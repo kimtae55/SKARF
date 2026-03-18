@@ -1,20 +1,58 @@
 #!/usr/bin/env python3
 """Scenario-based oracle simulation for knowledge-guided survival modeling.
 
-This benchmark expands the original oracle experiment in four directions:
+This benchmark evaluates:
 1) Multiple dimensional regimes via grids over training n and p.
-2) Multiple covariate generation mechanisms.
-3) Multiple prior encodings, including noisy float scores and rank-based priors.
+2) Multiple prior encodings, including score-based and rank-based priors.
+3) Multiple penalty types via l1-ratio grids (ridge / elastic-net / lasso).
 4) Multiple model families: Cox PH and Weibull AFT, each with
-   baseline and knowledge-guided variants where applicable.
+   baseline, weighted, and conflict-adaptive variants where applicable.
 
 Survival times are generated from a Cox proportional hazards model with a
 constant baseline hazard.
 
-How to run:
-1) Rebuild summary CSV only:      python src/simulation.py --summary-only
-2) Rebuild summary figures only:  python src/simulation.py --plot-only
-3) Run full experiment with progress bar:  python src/simulation.py (need to refactor so that i can use hpc)
+Common local runs:
+1) Full local experiment:
+   python src/simulation.py
+
+2) Rebuild summary CSV from an existing raw CSV:
+   python src/simulation.py --summary-only
+
+3) Rebuild summary figures from an existing summary or raw CSV:
+   python src/simulation.py --plot-only
+
+4) Generate only the representative data-overview figure:
+   python src/simulation.py --data-overview-only
+
+Shard/HPC workflow:
+1) Submit a Slurm array for the full default experiment:
+   ./scripts/submit_simulation_array.sh 32 \
+     --n-grid 100,200,300,500 \
+     --total-samples 1000 \
+     --p-grid 70 \
+     --s-grid 11 \
+     --models cox_lasso,weibull_aft,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv \
+     --rho-list 1.0,0.9,0.7,0.5 \
+     --l1-ratio-grid 0.0,0.5,1.0 \
+     --lam-grid 0.001,0.01,0.1,0.5,1,5 \
+     --cv-folds 5 \
+     --n-repeats 5 \
+     --seed 42 \
+     --alpha 3.0 \
+     --baseline-hazard 0.001 \
+     --censoring-hazard 0.002 \
+     --noise-kind uniform \
+     --ibs-num-times 15
+
+2) Merge shard CSVs and rebuild final outputs after jobs complete:
+   ./scripts/finalize_simulation_results.sh
+
+How sharding works:
+- The full outer loop is the Cartesian product of (repeat, scenario).
+- shard-count is the number of partitions of that outer loop.
+- shard-index selects one partition in [0, shard-count).
+- Each shard still runs all requested models / l1-ratios / priors for its assigned
+  (repeat, scenario) work items.
 """
 
 from __future__ import annotations
@@ -24,6 +62,8 @@ import csv
 import json
 import math
 import os
+import re
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -33,6 +73,7 @@ os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from lifelines import KaplanMeierFitter
 from augment import (
     adapt_weights_with_conflict,
     build_prior_specs,
@@ -65,6 +106,27 @@ class ProgressTracker:
             print("", flush=True)
 
 
+def build_work_items(
+    scenarios: Sequence[Scenario],
+    repeat_seeds: Sequence[int],
+    shard_index: int = 0,
+    shard_count: int = 1,
+) -> List[Tuple[int, int, Scenario]]:
+    if shard_count < 1:
+        raise ValueError("shard-count must be >= 1")
+    if shard_index < 0 or shard_index >= shard_count:
+        raise ValueError("shard-index must satisfy 0 <= shard-index < shard-count")
+
+    items: List[Tuple[int, int, Scenario]] = []
+    flat_idx = 0
+    for rep_idx, rep_seed in enumerate(repeat_seeds):
+        for scenario in scenarios:
+            if flat_idx % shard_count == shard_index:
+                items.append((rep_idx, int(rep_seed), scenario))
+            flat_idx += 1
+    return items
+
+
 def append_record_csv(record: ExperimentRecord, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     needs_header = (not output_path.exists()) or output_path.stat().st_size == 0
@@ -73,6 +135,13 @@ def append_record_csv(record: ExperimentRecord, output_path: Path) -> None:
         if needs_header:
             writer.writeheader()
         writer.writerow(asdict(record))
+
+
+def initialize_raw_csv(output_path: Path) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=RAW_FIELDNAMES)
+        writer.writeheader()
 
 
 def parse_int_list(value: str) -> List[int]:
@@ -116,107 +185,82 @@ def generate_aft_past_design(
     rng: np.random.Generator,
     scenario: Scenario,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    # Generalized version of the pasted AFT construction:
-    # the final 11 columns are always the active block, with 5 categorical
-    # variables followed by 6 numerical variables, and the two columns
-    # immediately before them play the quadratic and cubic nuisance roles.
+    # Stable sparse mixed-feature design:
+    # the final 11 columns are always the active block, with 5 binary
+    # categorical variables followed by 6 Gaussian numerical variables.
+    # All remaining columns are Gaussian noise with zero effect.
     n_total = scenario.total_samples
     p = scenario.n_features
-    if p < 13:
-        raise ValueError("This AFT construction requires n_features >= 13.")
+    if p < 11:
+        raise ValueError("This simulation setup requires n_features >= 11.")
 
     cat_start = p - 11
     num_start = p - 6
-    quad_idx = p - 13
-    cubic_idx = p - 12
 
-    x = np.zeros((n_total, p), dtype=float)
+    x = rng.normal(loc=0.0, scale=1.0, size=(n_total, p))
 
-    normal_idx = list(range(0, cat_start))
-    normal_idx.extend(range(num_start, p))
-    normal_scales = np.ones(p, dtype=float)
-    normal_scales[quad_idx] = math.sqrt(2.0)
-    normal_scales[cubic_idx] = math.sqrt(15.0)
-    normal_scales[num_start + 1] = math.sqrt(2.0)
-    normal_scales[num_start + 2] = math.sqrt(15.0)
-    normal_scales[num_start + 4] = math.sqrt(2.0)
-    normal_scales[num_start + 5] = math.sqrt(15.0)
-    for idx in normal_idx:
-        x[:, idx] = rng.normal(loc=0.0, scale=normal_scales[idx], size=n_total)
-
-    # Five 3-level categorical covariates occupying the final active block.
+    # Five binary categorical covariates occupying the first half of the active block.
+    binary_probs = [0.25, 0.35, 0.50, 0.65, 0.75]
     for offset in range(5):
         idx = cat_start + offset
-        raw_j = 490 + offset
-        p1 = 0.2
-        p2 = 0.7 - (494 - raw_j) / 10.0
-        p3 = 1.0 - p1 - p2
-        x[:, idx] = rng.choice(np.array([1.0, 2.0, 3.0]), size=n_total, p=[p1, p2, p3])
+        x[:, idx] = rng.binomial(1, binary_probs[offset], size=n_total).astype(float)
 
-    beta_small = rng.uniform(-0.05, 0.05, size=cat_start)
     beta = np.zeros(p, dtype=float)
-    beta[:cat_start] = beta_small
-
-    # The two nuisance nonlinear terms immediately preceding the active block
-    # remain in the same small-noise regime as the linear nuisance effects.
     eta = np.zeros(n_total, dtype=float)
-    eta += x[:, :quad_idx] @ beta[:quad_idx]
-    eta += beta[quad_idx] * np.square(x[:, quad_idx])
-    eta += beta[cubic_idx] * np.power(x[:, cubic_idx], 3.0)
 
-    categorical_effects = [
-        (-0.30, 0.30),
-        (-0.50, 1.00),
-        (-1.00, 1.00),
-        (1.00, 1.00),
-        (1.00, 1.50),
-    ]
+    categorical_effects = np.asarray([0.35, 0.50, 0.70, -0.45, -0.60], dtype=float)
     # Important predictors are exactly the final 11 columns:
     #   - the first 5 within that block are categorical actives
     #   - the final 6 within that block are numerical actives
     #
     # Significant categorical effects for the last 11-feature block:
-    # These are moderated from the original very-large effects so the
-    # benchmark remains challenging without inducing frequent quasi-separation,
-    # which otherwise makes the comparison between lasso and knowledge-guided
-    # penalties unfairly dominated by numerical pathologies.
-    # cat 1: I(level=2) -> -0.30, I(level=3) -> 0.30
-    # cat 2: I(level=2) -> -0.50, I(level=3) -> 1.00
-    # cat 3: I(level=2) -> -1.00, I(level=3) -> 1.00
-    # cat 4: I(level=2) -> 1.00,  I(level=3) -> 1.00
-    # cat 5: I(level=2) -> 1.00,  I(level=3) -> 1.50
-    for offset, (beta_lvl2, beta_lvl3) in enumerate(categorical_effects):
+    # cat 1: +0.35
+    # cat 2: +0.50
+    # cat 3: +0.70
+    # cat 4: -0.45
+    # cat 5: -0.60
+    for offset, coef in enumerate(categorical_effects):
         idx = cat_start + offset
-        eta += beta_lvl2 * (x[:, idx] == 2.0).astype(float)
-        eta += beta_lvl3 * (x[:, idx] == 3.0).astype(float)
+        beta[idx] = coef
+        eta += coef * x[:, idx]
 
-    powers = np.array([1.0, 2.0, 3.0], dtype=float)
+    numerical_effects = np.asarray([0.60, 0.45, 0.30, -0.60, -0.45, -0.30], dtype=float)
     # Significant numerical effects for the last 6 columns:
-    # num 1: beta * sd =  0.6  -> beta ~=  0.6
-    # num 2: beta * sd =  0.7  -> beta ~=  0.7 / sqrt(2)  ~=  0.495
-    # num 3: beta * sd =  0.8  -> beta ~=  0.8 / sqrt(15) ~=  0.207
-    # num 4: beta * sd = -0.6  -> beta ~= -0.6
-    # num 5: beta * sd = -0.7  -> beta ~= -0.7 / sqrt(2)  ~= -0.495
-    # num 6: beta * sd = -0.8  -> beta ~= -0.8 / sqrt(15) ~= -0.207
-    for k_idx, power in enumerate(powers, start=1):
-        left_idx = num_start + k_idx - 1
-        right_idx = num_start + 3 + k_idx - 1
-        left_coef = (0.5 + k_idx / 10.0) / float(np.std(x[:, left_idx], ddof=0))
-        right_coef = -(0.5 + k_idx / 10.0) / float(np.std(x[:, right_idx], ddof=0))
-        beta[left_idx] = left_coef
-        beta[right_idx] = right_coef
-        eta += left_coef * np.power(x[:, left_idx], power)
-        eta += right_coef * np.power(x[:, right_idx], power)
+    # num 1: +0.60
+    # num 2: +0.45
+    # num 3: +0.30
+    # num 4: -0.60
+    # num 5: -0.45
+    # num 6: -0.30
+    for offset, coef in enumerate(numerical_effects):
+        idx = num_start + offset
+        beta[idx] = coef
+        eta += coef * x[:, idx]
 
     support = np.arange(cat_start, p, dtype=int)
     ground_truth_score = np.zeros(p, dtype=float)
 
-    categorical_strength = np.asarray([max(abs(a), abs(b)) for a, b in categorical_effects], dtype=float)
-    numerical_strength = np.asarray([abs(beta[idx]) for idx in range(num_start, p)], dtype=float)
+    categorical_strength = np.abs(categorical_effects)
+    numerical_strength = np.abs(numerical_effects)
     active_strength = np.concatenate([categorical_strength, numerical_strength])
     active_strength = active_strength / max(float(np.max(active_strength)), 1e-12)
     ground_truth_score[support] = active_strength
-    return x, eta, support, ground_truth_score
+    return x, eta, beta, support, ground_truth_score
+
+
+def generate_survival_components(
+    rng: np.random.Generator,
+    scenario: Scenario,
+    baseline_hazard: float,
+    censoring_hazard: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    x, linear_predictor, beta_true, support, ground_truth_score = generate_aft_past_design(rng, scenario)
+    uniforms = rng.uniform(0.0, 1.0, size=scenario.total_samples)
+    event_time = -np.log(np.maximum(uniforms, 1e-12)) / (baseline_hazard * np.exp(linear_predictor))
+    censor_time = rng.exponential(scale=1.0 / censoring_hazard, size=scenario.total_samples)
+    observed_time = np.minimum(event_time, censor_time)
+    event = (event_time <= censor_time).astype(bool)
+    return x, observed_time, event, beta_true, support, ground_truth_score, event_time, censor_time
 
 
 def generate_survival_dataset(
@@ -225,15 +269,12 @@ def generate_survival_dataset(
     baseline_hazard: float,
     censoring_hazard: float,
 ) -> Dataset:
-    x, linear_predictor, support, ground_truth_score = generate_aft_past_design(rng, scenario)
-    beta_true = np.zeros(scenario.n_features, dtype=float)
-    beta_true[support] = 1.0
-    clipped_eta = np.clip(linear_predictor, -20.0, 20.0)
-    uniforms = rng.uniform(0.0, 1.0, size=scenario.total_samples)
-    event_time = -np.log(np.maximum(uniforms, 1e-12)) / (baseline_hazard * np.exp(clipped_eta))
-    censor_time = rng.exponential(scale=1.0 / censoring_hazard, size=scenario.total_samples)
-    observed_time = np.minimum(event_time, censor_time)
-    event = (event_time <= censor_time).astype(bool)
+    x, observed_time, event, beta_true, support, ground_truth_score, _, _ = generate_survival_components(
+        rng,
+        scenario,
+        baseline_hazard,
+        censoring_hazard,
+    )
     return Dataset(
         x=x,
         time=observed_time,
@@ -340,6 +381,7 @@ def fit_model(
     time_train: np.ndarray,
     event_train: np.ndarray,
     lam: float,
+    l1_ratio: float,
     penalty_weights: np.ndarray,
     feature_names: Sequence[str],
     args: argparse.Namespace,
@@ -350,6 +392,7 @@ def fit_model(
             time_train=time_train,
             event_train=event_train,
             lam=lam,
+            l1_ratio=l1_ratio,
             penalty_weights=penalty_weights,
             feature_names=list(feature_names),
             weighted=spec.weighted,
@@ -360,6 +403,7 @@ def fit_model(
             time_train=time_train,
             event_train=event_train,
             lam=lam,
+            l1_ratio=l1_ratio,
             penalty_weights=penalty_weights,
             feature_names=list(feature_names),
             weighted=spec.weighted,
@@ -379,22 +423,48 @@ def evaluate_model(
 ) -> Tuple[float, float]:
     from sksurv.metrics import concordance_index_ipcw, integrated_brier_score
 
+    eps = 1e-8
+    max_train_time = float(np.max(np.asarray(time_train, dtype=float))) - eps
+    time_test = np.asarray(time_test, dtype=float)
+    event_test = np.asarray(event_test, dtype=bool)
+    # IPCW-based metrics in scikit-survival require test follow-up to lie
+    # within the training follow-up range. Apply administrative censoring at
+    # the largest training time to keep evaluation well-defined.
+    time_test_eval = np.minimum(time_test, max_train_time)
+    event_test_eval = event_test & (time_test < max_train_time)
+    max_test_time = float(np.max(time_test_eval)) - eps
+
     y_train = make_structured_survival(time_train, event_train)
-    y_test = make_structured_survival(time_test, event_test)
+    y_test = make_structured_survival(time_test_eval, event_test_eval)
     risk_test = fitted.predict_risk(x_test)
-    tau = censoring_safe_tau(time_train, event_train, time_test)
+    tau = censoring_safe_tau(time_train, event_train, time_test_eval)
 
     cindex = float("nan")
     if tau is not None:
+        tau = min(float(tau), max_train_time, max_test_time)
         cindex = float(concordance_index_ipcw(y_train, y_test, risk_test, tau=tau)[0])
 
     ibs = float("nan")
     ibs_times = np.asarray(time_grid, dtype=float)
+    upper = min(max_train_time, max_test_time)
     if tau is not None:
-        ibs_times = ibs_times[ibs_times < tau]
+        upper = min(upper, float(tau) - eps)
+    ibs_times = ibs_times[np.isfinite(ibs_times) & (ibs_times > eps) & (ibs_times < upper)]
     if ibs_times.size > 0:
-        surv_test = fitted.predict_survival(x_test, ibs_times)
-        ibs = float(integrated_brier_score(y_train, y_test, surv_test, ibs_times))
+        try:
+            surv_test = fitted.predict_survival(x_test, ibs_times)
+            ibs = float(integrated_brier_score(y_train, y_test, surv_test, ibs_times))
+        except ValueError as exc:
+            message = str(exc)
+            match = re.search(r"largest observed time point:\s*([0-9eE+\-.]+)", message)
+            if match is None and "follow-up time of test data" not in message:
+                raise
+            fitted_upper = max_test_time if match is None else float(match.group(1)) - eps
+            ibs_times = ibs_times[ibs_times < fitted_upper]
+            if ibs_times.size == 0:
+                return cindex, float("nan")
+            surv_test = fitted.predict_survival(x_test, ibs_times)
+            ibs = float(integrated_brier_score(y_train, y_test, surv_test, ibs_times))
     return cindex, ibs
 
 
@@ -408,6 +478,7 @@ def tune_lambda(
     x_train: np.ndarray,
     time_train: np.ndarray,
     event_train: np.ndarray,
+    l1_ratio: float,
     penalty_weights: np.ndarray,
     feature_names: Sequence[str],
     lam_grid: Sequence[float],
@@ -415,11 +486,12 @@ def tune_lambda(
     rng: np.random.Generator,
     args: argparse.Namespace,
 ) -> float:
+    lam_candidates = candidate_lam_grid(spec, lam_grid)
     folds = kfold_indices(x_train.shape[0], n_folds, rng)
-    best_lambda = float(lam_grid[0])
+    best_lambda = float(lam_candidates[0])
     best_score = -np.inf
 
-    for lam in lam_grid:
+    for lam in lam_candidates:
         scores: List[float] = []
         for fold in folds:
             mask = np.ones(x_train.shape[0], dtype=bool)
@@ -441,7 +513,7 @@ def tune_lambda(
             x_tr, x_va, _, _ = standardize_train_test(x_tr_raw, x_va_raw)
             time_grid = evaluation_time_grid(t_tr, e_tr, t_va, args.ibs_num_times)
             try:
-                fitted = fit_model(spec, x_tr, t_tr, e_tr, float(lam), penalty_weights, feature_names, args)
+                fitted = fit_model(spec, x_tr, t_tr, e_tr, float(lam), float(l1_ratio), penalty_weights, feature_names, args)
                 cindex, _ = evaluate_model(fitted, x_tr, t_tr, e_tr, x_va, t_va, e_va, time_grid)
             except Exception:
                 continue
@@ -454,6 +526,8 @@ def tune_lambda(
                 best_score = mean_score
                 best_lambda = float(lam)
 
+    if not np.isfinite(best_score):
+        return float(lam_candidates[-1])
     return best_lambda
 
 
@@ -469,8 +543,8 @@ def build_scenarios(args: argparse.Namespace) -> List[Scenario]:
     scenarios: List[Scenario] = []
     for n_train in train_grid:
         for p in p_grid:
-            if p < 13:
-                raise ValueError("This Cox PH simulation setup requires p >= 13.")
+            if p < 11:
+                raise ValueError("This Cox PH simulation setup requires p >= 11.")
             if n_train >= args.total_samples:
                 continue
             name = f"ntrain{n_train}_N{args.total_samples}_p{p}_s{expected_active}_past_aft"
@@ -486,6 +560,106 @@ def build_scenarios(args: argparse.Namespace) -> List[Scenario]:
             )
     return scenarios
 
+
+def make_experiment_record(
+    *,
+    args: argparse.Namespace,
+    rep_idx: int,
+    scenario: Scenario,
+    prior_name: str,
+    rho: str,
+    model_name: str,
+    l1_ratio: float,
+    best_lambda: float,
+    cindex_ipcw: float,
+    ibs: float,
+    n_train: int,
+    censoring_rate: float,
+) -> ExperimentRecord:
+    return ExperimentRecord(
+        seed=args.seed,
+        repeat=rep_idx,
+        scenario=scenario.name,
+        total_samples=scenario.total_samples,
+        n_features=scenario.n_features,
+        n_active=scenario.n_active,
+        covariate_kind=scenario.covariate_kind,
+        prior_name=prior_name,
+        rho=rho,
+        model_name=model_name,
+        l1_ratio=float(l1_ratio),
+        best_lambda=float(best_lambda),
+        cindex_ipcw=float(cindex_ipcw),
+        ibs=float(ibs),
+        n_train=int(n_train),
+        n_test=int(scenario.total_samples - n_train),
+        censoring_rate=float(censoring_rate),
+    )
+
+
+def exception_brief(exc: Exception) -> str:
+    message = " ".join(str(exc).strip().split())
+    if len(message) > 240:
+        message = message[:237] + "..."
+    if not message:
+        return type(exc).__name__
+    return f"{type(exc).__name__}: {message}"
+
+
+def candidate_lam_grid(spec: ModelSpec, lam_grid: Sequence[float]) -> List[float]:
+    return sorted(set(float(lam) for lam in lam_grid))
+
+
+def fit_model_with_fallback(
+    spec: ModelSpec,
+    x_train: np.ndarray,
+    time_train: np.ndarray,
+    event_train: np.ndarray,
+    lam: float,
+    l1_ratio: float,
+    penalty_weights: np.ndarray,
+    feature_names: Sequence[str],
+    args: argparse.Namespace,
+) -> Tuple[object, float]:
+    candidates = [float(lam)]
+    for candidate in candidate_lam_grid(spec, [lam]):
+        if candidate > lam and candidate not in candidates:
+            candidates.append(candidate)
+
+    last_error: Exception | None = None
+    for candidate in candidates:
+        try:
+            fitted = fit_model(spec, x_train, time_train, event_train, candidate, float(l1_ratio), penalty_weights, feature_names, args)
+            return fitted, float(candidate)
+        except Exception as exc:
+            last_error = exc
+    assert last_error is not None
+    raise last_error
+
+
+def print_run_status(
+    *,
+    scenario: Scenario,
+    model_name: str,
+    l1_ratio: float,
+    used_lambda: float,
+    converged: bool,
+    prior_name: Optional[str] = None,
+    rho: Optional[str] = None,
+) -> None:
+    parts = [
+        f"scenario={scenario.name}",
+        f"model={model_name}",
+        f"l1_ratio={l1_ratio:.2f}",
+        f"lambda={used_lambda:g}",
+        f"converged={'yes' if converged else 'no'}",
+    ]
+    if prior_name is not None:
+        parts.insert(2, f"prior={prior_name}")
+    if rho is not None:
+        parts.insert(3, f"rho={rho}")
+    print("[run] " + " ".join(parts), file=sys.stderr, flush=True)
+
 def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = None) -> Tuple[List[ExperimentRecord], Dict[str, object]]:
     model_specs = build_model_specs(parse_name_list(args.models))
 
@@ -493,52 +667,59 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
     prior_specs = build_prior_specs()
     rho_values = parse_float_list(args.rho_list)
     lam_grid = sorted(set(parse_float_list(args.lam_grid)))
+    l1_ratio_values = sorted(set(parse_float_list(args.l1_ratio_grid)))
     rng_master = np.random.default_rng(args.seed)
 
     weighted_models = [m for m in model_specs if m.weighted]
     baseline_models = [m for m in model_specs if not m.weighted]
     baseline_prior = PriorSpec(name="none", uses_uncertainty=False, kind="float_score")
 
-    total_runs = args.n_repeats * len(scenarios) * (
+    repeat_seeds = [int(x) for x in rng_master.integers(0, 2**32 - 1, size=args.n_repeats)]
+    work_items = build_work_items(
+        scenarios,
+        repeat_seeds,
+        shard_index=int(args.shard_index),
+        shard_count=int(args.shard_count),
+    )
+
+    total_runs = len(work_items) * len(l1_ratio_values) * (
         len(baseline_models) + len(weighted_models) * (2 * len(rho_values) + 1)
     )
     progress = ProgressTracker(total_runs, enabled=(not args.no_progress))
 
     records: List[ExperimentRecord] = []
-    repeat_seeds = [int(x) for x in rng_master.integers(0, 2**32 - 1, size=args.n_repeats)]
 
     try:
-        for rep_idx, rep_seed in enumerate(repeat_seeds):
+        for rep_idx, rep_seed, scenario in work_items:
             rng_rep = np.random.default_rng(rep_seed)
-            for scenario in scenarios:
-                dataset = generate_survival_dataset(
-                    rng_rep,
-                    scenario,
-                    args.baseline_hazard,
-                    args.censoring_hazard,
-                )
-                perm = rng_rep.permutation(scenario.total_samples)
-                n_train = max(args.cv_folds + 1, min(int(scenario.train_size), scenario.total_samples - 1))
-                train_idx = perm[:n_train]
-                test_idx = perm[n_train:]
+            dataset = generate_survival_dataset(
+                rng_rep,
+                scenario,
+                args.baseline_hazard,
+                args.censoring_hazard,
+            )
+            perm = rng_rep.permutation(scenario.total_samples)
+            n_train = max(args.cv_folds + 1, min(int(scenario.train_size), scenario.total_samples - 1))
+            train_idx = perm[:n_train]
+            test_idx = perm[n_train:]
 
-                x_train_raw = dataset.x[train_idx]
-                x_test_raw = dataset.x[test_idx]
-                t_train = dataset.time[train_idx]
-                t_test = dataset.time[test_idx]
-                e_train = dataset.event[train_idx]
-                e_test = dataset.event[test_idx]
+            x_train_raw = dataset.x[train_idx]
+            x_test_raw = dataset.x[test_idx]
+            t_train = dataset.time[train_idx]
+            t_test = dataset.time[test_idx]
+            e_train = dataset.event[train_idx]
+            e_test = dataset.event[test_idx]
 
-                if np.sum(e_train) == 0 or np.sum(e_test) == 0:
-                    continue
+            if np.sum(e_train) == 0 or np.sum(e_test) == 0:
+                continue
 
-                x_train, x_test, _, _ = standardize_train_test(x_train_raw, x_test_raw)
-                feature_names = make_feature_names(scenario.n_features)
-                time_grid = evaluation_time_grid(t_train, e_train, t_test, args.ibs_num_times)
-                censoring_rate = float(1.0 - np.mean(dataset.event.astype(float)))
-                baseline_importance_by_family: Dict[str, np.ndarray] = {}
+            x_train, x_test, _, _ = standardize_train_test(x_train_raw, x_test_raw)
+            feature_names = make_feature_names(scenario.n_features)
+            time_grid = evaluation_time_grid(t_train, e_train, t_test, args.ibs_num_times)
+            censoring_rate = float(1.0 - np.mean(dataset.event.astype(float)))
+            baseline_importance_by_family: Dict[Tuple[str, float], np.ndarray] = {}
 
-                # Baseline models are evaluated once per scenario/repeat.
+            for l1_ratio in l1_ratio_values:
                 for spec in baseline_models:
                     penalty_weights = np.ones(scenario.n_features, dtype=float)
                     best_lambda = tune_lambda(
@@ -546,6 +727,7 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
                         x_train,
                         t_train,
                         e_train,
+                        float(l1_ratio),
                         penalty_weights,
                         feature_names,
                         lam_grid,
@@ -554,35 +736,54 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
                         args,
                     )
                     try:
-                        fitted = fit_model(spec, x_train, t_train, e_train, best_lambda, penalty_weights, feature_names, args)
-                        baseline_importance_by_family[spec.family] = fitted.feature_importance()
+                        fitted, used_lambda = fit_model_with_fallback(
+                            spec,
+                            x_train,
+                            t_train,
+                            e_train,
+                            best_lambda,
+                            float(l1_ratio),
+                            penalty_weights,
+                            feature_names,
+                            args,
+                        )
+                        baseline_importance_by_family[(spec.family, float(l1_ratio))] = fitted.feature_importance()
                         cindex, ibs = evaluate_model(fitted, x_train, t_train, e_train, x_test, t_test, e_test, time_grid)
-                        record = ExperimentRecord(
-                                seed=args.seed,
-                                repeat=rep_idx,
-                                scenario=scenario.name,
-                                total_samples=scenario.total_samples,
-                                n_features=scenario.n_features,
-                                n_active=scenario.n_active,
-                                covariate_kind=scenario.covariate_kind,
-                                prior_name=baseline_prior.name,
-                                rho="na",
-                                model_name=spec.name,
-                                best_lambda=best_lambda,
-                                cindex_ipcw=cindex,
-                                ibs=ibs,
-                                n_train=n_train,
-                                n_test=scenario.total_samples - n_train,
-                                censoring_rate=censoring_rate,
+                        record = make_experiment_record(
+                            args=args,
+                            rep_idx=rep_idx,
+                            scenario=scenario,
+                            prior_name=baseline_prior.name,
+                            rho="na",
+                            model_name=spec.name,
+                            l1_ratio=float(l1_ratio),
+                            best_lambda=used_lambda,
+                            cindex_ipcw=cindex,
+                            ibs=ibs,
+                            n_train=n_train,
+                            censoring_rate=censoring_rate,
                         )
                         records.append(record)
                         if raw_output_path is not None:
                             append_record_csv(record, raw_output_path)
+                        print_run_status(
+                            scenario=scenario,
+                            model_name=spec.name,
+                            l1_ratio=float(l1_ratio),
+                            used_lambda=used_lambda,
+                            converged=True,
+                        )
                     except Exception:
-                        pass
+                        print_run_status(
+                            scenario=scenario,
+                            model_name=spec.name,
+                            l1_ratio=float(l1_ratio),
+                            used_lambda=best_lambda,
+                            converged=False,
+                        )
                     progress.update()
 
-                # Knowledge-guided models vary over prior encodings.
+            for l1_ratio in l1_ratio_values:
                 for spec in weighted_models:
                     for prior_spec in prior_specs:
                         prior_rhos = rho_values if prior_spec.uses_uncertainty else [None]
@@ -597,7 +798,7 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
                             )
                             penalty_weights = prior_to_penalty_weights(prior_values, prior_spec, args.alpha)
                             if spec.conflict_adaptive:
-                                data_importance = baseline_importance_by_family.get(spec.family)
+                                data_importance = baseline_importance_by_family.get((spec.family, float(l1_ratio)))
                                 if data_importance is not None:
                                     penalty_weights = adapt_weights_with_conflict(
                                         penalty_weights,
@@ -612,6 +813,7 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
                                 x_train,
                                 t_train,
                                 e_train,
+                                float(l1_ratio),
                                 penalty_weights,
                                 feature_names,
                                 lam_grid,
@@ -620,12 +822,13 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
                                 args,
                             )
                             try:
-                                fitted = fit_model(
+                                fitted, used_lambda = fit_model_with_fallback(
                                     spec,
                                     x_train,
                                     t_train,
                                     e_train,
                                     best_lambda,
+                                    float(l1_ratio),
                                     penalty_weights,
                                     feature_names,
                                     args,
@@ -640,29 +843,42 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
                                     e_test,
                                     time_grid,
                                 )
-                                record = ExperimentRecord(
-                                        seed=args.seed,
-                                        repeat=rep_idx,
-                                        scenario=scenario.name,
-                                        total_samples=scenario.total_samples,
-                                        n_features=scenario.n_features,
-                                        n_active=scenario.n_active,
-                                        covariate_kind=scenario.covariate_kind,
-                                        prior_name=prior_spec.name,
-                                        rho="na" if rho is None else f"{rho_value:.2f}",
-                                        model_name=spec.name,
-                                        best_lambda=best_lambda,
-                                        cindex_ipcw=cindex,
-                                        ibs=ibs,
-                                        n_train=n_train,
-                                        n_test=scenario.total_samples - n_train,
-                                        censoring_rate=censoring_rate,
+                                record = make_experiment_record(
+                                    args=args,
+                                    rep_idx=rep_idx,
+                                    scenario=scenario,
+                                    prior_name=prior_spec.name,
+                                    rho="na" if rho is None else f"{rho_value:.2f}",
+                                    model_name=spec.name,
+                                    l1_ratio=float(l1_ratio),
+                                    best_lambda=used_lambda,
+                                    cindex_ipcw=cindex,
+                                    ibs=ibs,
+                                    n_train=n_train,
+                                    censoring_rate=censoring_rate,
                                 )
                                 records.append(record)
                                 if raw_output_path is not None:
                                     append_record_csv(record, raw_output_path)
+                                print_run_status(
+                                    scenario=scenario,
+                                    model_name=spec.name,
+                                    l1_ratio=float(l1_ratio),
+                                    used_lambda=used_lambda,
+                                    converged=True,
+                                    prior_name=prior_spec.name,
+                                    rho="na" if rho is None else f"{rho_value:.2f}",
+                                )
                             except Exception:
-                                pass
+                                print_run_status(
+                                    scenario=scenario,
+                                    model_name=spec.name,
+                                    l1_ratio=float(l1_ratio),
+                                    used_lambda=best_lambda,
+                                    converged=False,
+                                    prior_name=prior_spec.name,
+                                    rho="na" if rho is None else f"{rho_value:.2f}",
+                                )
                             progress.update()
     finally:
         progress.close()
@@ -673,9 +889,13 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
         "n_repeats": int(args.n_repeats),
         "cv_folds": int(args.cv_folds),
         "lam_grid": lam_grid,
+        "l1_ratio_grid": l1_ratio_values,
         "scenarios": [asdict(s) for s in scenarios],
         "models": [asdict(m) for m in model_specs],
         "priors": [asdict(p) for p in prior_specs],
+        "shard_index": int(args.shard_index),
+        "shard_count": int(args.shard_count),
+        "n_work_items": len(work_items),
     }
     return records, metadata
 
@@ -692,6 +912,7 @@ def summarize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         "prior_name",
         "rho",
         "model_name",
+        "l1_ratio",
         "n_train",
         "n_test",
     ]
@@ -730,20 +951,31 @@ def save_summary_csv(summary: pd.DataFrame, output_path: Path) -> None:
     summary.to_csv(output_path, index=False, float_format="%.4f")
 
 
-def method_label(row: pd.Series) -> str:
+def penalty_label(l1_ratio: float) -> str:
+    l1 = float(l1_ratio)
+    if abs(l1 - 0.0) < 1e-8:
+        return "ridge"
+    if abs(l1 - 1.0) < 1e-8:
+        return "lasso"
+    return f"elastic-net ({l1:.1f})"
+
+
+def method_label(row: pd.Series, include_penalty: bool = True) -> str:
     prior_name = str(row["prior_name"])
     rho = str(row["rho"])
     model_name = str(row["model_name"])
+    penalty = penalty_label(float(row["l1_ratio"]))
+    penalty_suffix = f" | {penalty}" if include_penalty else ""
     if prior_name == "none":
-        return "lasso"
+        return penalty if include_penalty else "baseline"
     prefix = "kasurv, " if "kasurv" in model_name else ""
     if prior_name == "float_with_uncertainty":
-        return f"{prefix}score, rho={rho}"
+        return f"{prefix}score, rho={rho}{penalty_suffix}"
     if prior_name == "rank_with_uncertainty":
-        return f"{prefix}rank, rho={rho}"
+        return f"{prefix}rank, rho={rho}{penalty_suffix}"
     if prior_name == "rank_without_uncertainty":
-        return f"{prefix}rank, deterministic"
-    return f"{prefix}{prior_name}, rho={rho}"
+        return f"{prefix}rank, deterministic{penalty_suffix}"
+    return f"{prefix}{prior_name}, rho={rho}{penalty_suffix}"
 
 
 def family_label(model_name: str) -> str:
@@ -767,11 +999,43 @@ def family_display_order(family: str) -> int:
     return order.get(family, 99)
 
 
-def build_plot_dataframe(summary: pd.DataFrame) -> pd.DataFrame:
+def build_plot_dataframe(summary: pd.DataFrame, include_penalty: bool = True) -> pd.DataFrame:
     plot_df = summary.copy()
     plot_df["family"] = plot_df["model_name"].map(family_label)
-    plot_df["method"] = plot_df.apply(method_label, axis=1)
+    plot_df["method"] = plot_df.apply(lambda row: method_label(row, include_penalty=include_penalty), axis=1)
+    plot_df["penalty_order"] = plot_df["l1_ratio"].map(
+        lambda x: 0 if abs(float(x) - 0.0) < 1e-8 else (2 if abs(float(x) - 1.0) < 1e-8 else 1)
+    )
+    plot_df["method_order"] = plot_df["model_name"].map(
+        lambda name: 0
+        if name.endswith("lasso") or name == "weibull_aft"
+        else (2 if "kasurv" in name else 1)
+    )
+    plot_df["rho_order"] = plot_df["rho"].map(lambda x: 99.0 if str(x) == "na" else -float(x))
     return plot_df
+
+
+def method_style(method: str) -> Tuple[str, str]:
+    if method.startswith("kasurv, score"):
+        base = ["#74c476", "#41ab5d", "#238b45"][penalty_index_from_method(method)]
+    elif method.startswith("kasurv, rank"):
+        base = ["#cbc9e2", "#9e9ac8", "#756bb1"][penalty_index_from_method(method)]
+    elif method.startswith("score"):
+        base = ["#bdd7e7", "#6baed6", "#2171b5"][penalty_index_from_method(method)]
+    elif method.startswith("rank"):
+        base = ["#fcae91", "#fb6a4a", "#cb181d"][penalty_index_from_method(method)]
+    else:
+        base = ["#969696", "#525252", "#111111"][penalty_index_from_method(method)]
+    linestyle = "--" if method == "baseline" or (("lasso" in method and "|" not in method) or method.endswith("| lasso") or method == "lasso") else "-"
+    return base, linestyle
+
+
+def penalty_index_from_method(method: str) -> int:
+    if "ridge" in method:
+        return 0
+    if "elastic-net" in method:
+        return 1
+    return 2
 
 
 def save_summary_png_single(summary: pd.DataFrame, output_path: Path, title_suffix: str) -> None:
@@ -784,49 +1048,15 @@ def save_summary_png_single(summary: pd.DataFrame, output_path: Path, title_suff
         plt.close(fig)
         return
 
-    plot_df = build_plot_dataframe(summary)
+    include_penalty = summary["l1_ratio"].nunique(dropna=False) > 1
+    plot_df = build_plot_dataframe(summary, include_penalty=include_penalty)
     families = sorted(plot_df["family"].unique().tolist(), key=family_display_order)
-    method_order = [
-        "lasso",
-        "score, rho=1.00",
-        "score, rho=0.90",
-        "score, rho=0.70",
-        "score, rho=0.50",
-        "rank, rho=1.00",
-        "rank, rho=0.90",
-        "rank, rho=0.70",
-        "rank, rho=0.50",
-        "kasurv, score, rho=1.00",
-        "kasurv, score, rho=0.90",
-        "kasurv, score, rho=0.70",
-        "kasurv, score, rho=0.50",
-        "kasurv, rank, rho=1.00",
-        "kasurv, rank, rho=0.90",
-        "kasurv, rank, rho=0.70",
-        "kasurv, rank, rho=0.50",
-    ]
-    methods = [m for m in method_order if m in plot_df["method"].unique()]
-    color_map = {
-        "lasso": "#2f2f2f",
-        "score, rho=1.00": "#084594",
-        "score, rho=0.90": "#2171b5",
-        "score, rho=0.70": "#6baed6",
-        "score, rho=0.50": "#bdd7e7",
-        "rank, rho=1.00": "#99000d",
-        "rank, rho=0.90": "#cb181d",
-        "rank, rho=0.70": "#fb6a4a",
-        "rank, rho=0.50": "#fcae91",
-        "kasurv, score, rho=1.00": "#005a32",
-        "kasurv, score, rho=0.90": "#238b45",
-        "kasurv, score, rho=0.70": "#41ab5d",
-        "kasurv, score, rho=0.50": "#74c476",
-        "kasurv, rank, rho=1.00": "#54278f",
-        "kasurv, rank, rho=0.90": "#756bb1",
-        "kasurv, rank, rho=0.70": "#9e9ac8",
-        "kasurv, rank, rho=0.50": "#cbc9e2",
-    }
-    style_map = {m: ("--" if m == "lasso" else "-") for m in methods}
-
+    method_meta = (
+        plot_df[["method", "penalty_order", "method_order", "rho_order"]]
+        .drop_duplicates()
+        .sort_values(["penalty_order", "method_order", "rho_order", "method"])
+    )
+    methods = method_meta["method"].tolist()
     panel_specs = [
         ("n_train", "cindex_ipcw_mean", "IPCW C-index vs training n"),
         ("n_train", "ibs_mean", "IBS vs training n"),
@@ -854,14 +1084,15 @@ def save_summary_png_single(summary: pd.DataFrame, output_path: Path, title_suff
                 sub = agg[agg["method"] == method]
                 if sub.empty:
                     continue
+                color, linestyle = method_style(method)
                 (line,) = ax.plot(
                     sub[x_col].to_numpy(),
                     sub[y_col].to_numpy(),
                     marker="o",
-                    linewidth=2.1 if method == "lasso" else 1.8,
+                    linewidth=2.1 if ("lasso" in method or method == "baseline") else 1.8,
                     markersize=4,
-                    color=color_map.get(method, "#555555"),
-                    linestyle=style_map.get(method, "-"),
+                    color=color,
+                    linestyle=linestyle,
                     label=method,
                 )
                 legend_handles.setdefault(method, line)
@@ -908,18 +1139,148 @@ def save_summary_png(summary: pd.DataFrame, output_path: Path) -> List[Path]:
     suffix = output_path.suffix or ".png"
     parent = output_path.parent
 
-    setting_df = summary[["n_active", "covariate_kind"]].drop_duplicates().sort_values(["n_active", "covariate_kind"])
+    setting_df = (
+        summary[["n_active", "covariate_kind", "l1_ratio"]]
+        .drop_duplicates()
+        .sort_values(["n_active", "covariate_kind", "l1_ratio"])
+    )
     for row in setting_df.itertuples(index=False):
         n_active = int(row.n_active)
         cov_kind = str(row.covariate_kind)
-        subset = summary[(summary["n_active"] == n_active) & (summary["covariate_kind"] == cov_kind)].copy()
+        l1_ratio = float(row.l1_ratio)
+        subset = summary[
+            (summary["n_active"] == n_active)
+            & (summary["covariate_kind"] == cov_kind)
+            & (summary["l1_ratio"] == l1_ratio)
+        ].copy()
         if subset.empty:
             continue
-        setting_path = parent / f"{stem}_s{n_active}_{cov_kind}{suffix}"
-        title_suffix = f"Setting: s={n_active}, covariance={cov_kind}"
+        penalty_slug = penalty_label(l1_ratio).replace(" ", "_").replace("(", "").replace(")", "").replace(".", "p")
+        setting_path = parent / f"{stem}_s{n_active}_{cov_kind}_{penalty_slug}{suffix}"
+        title_suffix = f"Setting: s={n_active}, covariance={cov_kind}, penalty={penalty_label(l1_ratio)}"
         save_summary_png_single(subset, setting_path, title_suffix)
         saved_paths.append(setting_path)
     return saved_paths
+
+
+def save_data_overview_png(args: argparse.Namespace, output_path: Path) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    scenarios = build_scenarios(args)
+    if not scenarios:
+        raise ValueError("No valid scenario available for the data overview figure.")
+
+    # Use the first configured scenario as the representative synthetic design.
+    scenario = scenarios[0]
+    rng = np.random.default_rng(args.seed)
+    (
+        x,
+        observed_time,
+        event,
+        beta_true,
+        support,
+        ground_truth_score,
+        event_time,
+        censor_time,
+    ) = generate_survival_components(rng, scenario, args.baseline_hazard, args.censoring_hazard)
+
+    fig = plt.figure(figsize=(16, 10))
+    gs = fig.add_gridspec(2, 2, hspace=0.28, wspace=0.22)
+
+    ax_time = fig.add_subplot(gs[0, 0])
+    event_mask = event.astype(bool)
+    ax_time.hist(
+        observed_time[event_mask],
+        bins=28,
+        alpha=0.75,
+        color="#2166ac",
+        label="Observed events",
+    )
+    ax_time.hist(
+        observed_time[~event_mask],
+        bins=28,
+        alpha=0.65,
+        color="#ef8a62",
+        label="Observed censoring",
+    )
+    ax_time.set_title("Observed Follow-Up Time")
+    ax_time.set_xlabel("Observed time")
+    ax_time.set_ylabel("Count")
+    ax_time.grid(alpha=0.18)
+    ax_time.legend(frameon=False)
+
+    ax_censor = fig.add_subplot(gs[0, 1])
+    kmf = KaplanMeierFitter()
+    kmf.fit(observed_time, event_observed=event.astype(bool), label="KM survival estimate")
+    kmf.plot_survival_function(ax=ax_censor, color="#4daf4a", linewidth=2.2, ci_show=True)
+    censoring_rate = 1.0 - float(np.mean(event.astype(float)))
+    event_rate = float(np.mean(event.astype(float)))
+    median_time = float(np.median(observed_time))
+    ax_censor.axvline(median_time, color="#636363", linestyle="--", linewidth=1.4)
+    ax_censor.text(
+        0.98,
+        0.95,
+        f"event rate = {event_rate:.2f}\ncensoring rate = {censoring_rate:.2f}\nmedian observed time = {median_time:.2f}",
+        transform=ax_censor.transAxes,
+        ha="right",
+        va="top",
+        fontsize=10,
+        bbox=dict(facecolor="white", edgecolor="none", alpha=0.8),
+    )
+    ax_censor.set_title("Kaplan-Meier Survival Curve")
+    ax_censor.set_xlabel("Time")
+    ax_censor.set_ylabel("Survival probability")
+    ax_censor.set_ylim(0.0, 1.02)
+    ax_censor.grid(alpha=0.18)
+    ax_censor.legend(frameon=False)
+
+    ax_support = fig.add_subplot(gs[1, 0])
+    feature_idx = np.arange(1, scenario.n_features + 1)
+    colors = np.where(np.isin(np.arange(scenario.n_features), support), "#d73027", "#bdbdbd")
+    ax_support.bar(feature_idx, ground_truth_score, color=colors, width=0.9)
+    ax_support.set_title("Full Feature Space and True Support")
+    ax_support.set_xlabel("Feature index")
+    ax_support.set_ylabel("Ground-truth score")
+    ax_support.grid(alpha=0.18, axis="y")
+    ax_support.set_xlim(0.5, scenario.n_features + 0.5)
+    active_start = int(support[0] + 1)
+    active_end = int(support[-1] + 1)
+    ax_support.axvspan(active_start - 0.5, active_end + 0.5, color="#fee090", alpha=0.25)
+    ax_support.text(
+        0.02,
+        0.95,
+        f"active block = features {active_start}-{active_end}",
+        transform=ax_support.transAxes,
+        ha="left",
+        va="top",
+        fontsize=10,
+    )
+
+    ax_active = fig.add_subplot(gs[1, 1])
+    active_idx = support
+    active_labels = [f"x{j + 1}" for j in active_idx]
+    active_beta = beta_true[active_idx]
+    active_colors = ["#1f78b4" if val > 0 else "#e31a1c" for val in active_beta]
+    ax_active.bar(active_labels, active_beta, color=active_colors)
+    ax_active.axhline(0.0, color="#333333", linewidth=1.0)
+    ax_active.set_title("Active Set Coefficients")
+    ax_active.set_xlabel("Active feature")
+    ax_active.set_ylabel("Coefficient value")
+    ax_active.grid(alpha=0.18, axis="y")
+    ax_active.tick_params(axis="x", rotation=35)
+    for idx, val in enumerate(active_beta):
+        va = "bottom" if val >= 0 else "top"
+        offset = 0.02 if val >= 0 else -0.02
+        ax_active.text(idx, val + offset, f"{val:.2f}", ha="center", va=va, fontsize=9)
+
+    fig.suptitle(
+        "Synthetic Data Overview\n"
+        f"N={scenario.total_samples}, p={scenario.n_features}, active set={scenario.n_active}, "
+        f"train n={scenario.train_size}, baseline hazard={args.baseline_hazard:g}, censoring hazard={args.censoring_hazard:g}",
+        y=0.98,
+    )
+    fig.savefig(output_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
 
 
 def save_metadata(metadata: Dict[str, object], output_path: Path) -> None:
@@ -931,28 +1292,35 @@ def build_argparser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Expanded oracle simulation for knowledge-guided survival models")
     p.add_argument("--n-grid", type=str, default="100,200,300,500")
     p.add_argument("--total-samples", type=int, default=1000)
-    p.add_argument("--p-grid", type=str, default="80")
+    p.add_argument("--p-grid", type=str, default="70")
     p.add_argument("--s-grid", type=str, default="11")
     p.add_argument(
         "--models",
         type=str,
-        default="cox_lasso,cox_weighted,cox_kasurv,weibull_aft,weibull_aft_weighted,weibull_aft_kasurv",
+        default="cox_lasso,weibull_aft,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv",
     )
     p.add_argument("--rho-list", type=str, default="1.0,0.9,0.7,0.5")
-    p.add_argument("--lam-grid", type=str, default="0.001,0.003,0.01,0.03,0.1,0.3,0.5,1.0")
+    p.add_argument("--l1-ratio-grid", type=str, default="0.0,0.5,1.0")
+    p.add_argument("--lam-grid", type=str, default="0.001,0.01,0.1,0.5,1,5")    
     p.add_argument("--cv-folds", type=int, default=5)
     p.add_argument("--n-repeats", type=int, default=5)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--alpha", type=float, default=5.0)
-    p.add_argument("--baseline-hazard", type=float, default=0.02)
-    p.add_argument("--censoring-hazard", type=float, default=0.01)
+    p.add_argument("--alpha", type=float, default=3.0)
+    p.add_argument("--baseline-hazard", type=float, default=0.001)
+    p.add_argument("--censoring-hazard", type=float, default=0.002)
     p.add_argument("--noise-kind", type=str, default="uniform", choices=["uniform", "normal"])
     p.add_argument("--ibs-num-times", type=int, default=15)
     p.add_argument("--no-progress", action="store_true")
+    p.add_argument("--raw-only", action="store_true")
     p.add_argument("--summary-only", action="store_true")
     p.add_argument("--plot-only", action="store_true")
+    p.add_argument("--data-overview-only", action="store_true")
+    p.add_argument("--skip-overview", action="store_true")
+    p.add_argument("--shard-index", type=int, default=0)
+    p.add_argument("--shard-count", type=int, default=1)
     p.add_argument("--output-summary-csv", type=str, default="results/simulation_summary.csv")
     p.add_argument("--output-summary-png", type=str, default="results/simulation_summary.png")
+    p.add_argument("--output-data-overview-png", type=str, default="results/simulation_data_overview.png")
     p.add_argument("--output-raw-csv", type=str, default="results/simulation_raw.csv")
     p.add_argument("--output-metadata", type=str, default="results/simulation_metadata.json")
     return p
@@ -960,17 +1328,25 @@ def build_argparser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_argparser().parse_args()
-    raw_path = Path(args.output_raw_csv)
-    summary_path = Path(args.output_summary_csv)
-    png_path = Path(args.output_summary_png)
-    metadata_path = Path(args.output_metadata)
+    raw_path = Path(args.output_raw_csv).expanduser().resolve()
+    summary_path = Path(args.output_summary_csv).expanduser().resolve()
+    png_path = Path(args.output_summary_png).expanduser().resolve()
+    overview_png_path = Path(args.output_data_overview_png).expanduser().resolve()
+    metadata_path = Path(args.output_metadata).expanduser().resolve()
+
+    print("Output paths:")
+    print(f"  raw: {raw_path}")
+    print(f"  summary: {summary_path}")
+    print(f"  summary_png: {png_path}")
+    print(f"  data_overview_png: {overview_png_path}")
+    print(f"  metadata: {metadata_path}")
 
     if args.summary_only:
         if not raw_path.exists():
             raise FileNotFoundError("No existing raw CSV found for --summary-only.")
         summary = summarize_dataframe(pd.read_csv(raw_path))
         save_summary_csv(summary, summary_path)
-        print(f"Saved summary to: {args.output_summary_csv}")
+        print(f"Saved summary to: {summary_path}")
         return
 
     if args.plot_only:
@@ -987,10 +1363,26 @@ def main() -> None:
             print(path)
         return
 
+    if args.data_overview_only:
+        saved_path = save_data_overview_png(args, overview_png_path)
+        print(f"Saved data overview figure to: {saved_path}")
+        return
+
+    overview_saved_path: Optional[Path] = None
+    if not args.skip_overview:
+        overview_saved_path = save_data_overview_png(args, overview_png_path)
+        print(f"Saved data overview figure to: {overview_saved_path}")
+
     if raw_path.exists():
         raw_path.unlink()
+    initialize_raw_csv(raw_path)
 
     records, metadata = run_experiment(args, raw_output_path=raw_path)
+    if args.raw_only:
+        save_metadata(metadata, metadata_path)
+        print(f"Saved raw results to: {raw_path}")
+        print(f"Saved metadata to: {metadata_path}")
+        return
     if raw_path.exists() and raw_path.stat().st_size > 0:
         raw_df = pd.read_csv(raw_path)
         summary = summarize_dataframe(raw_df)
@@ -1000,12 +1392,14 @@ def main() -> None:
     save_summary_csv(summary, summary_path)
     saved_pngs = save_summary_png(summary, png_path)
     save_metadata(metadata, metadata_path)
-    print(f"Saved raw results to: {args.output_raw_csv}")
-    print(f"Saved summary to: {args.output_summary_csv}")
+    print(f"Saved raw results to: {raw_path}")
+    print(f"Saved summary to: {summary_path}")
     print("Saved summary figures:")
     for path in saved_pngs:
         print(path)
-    print(f"Saved metadata to: {args.output_metadata}")
+    if overview_saved_path is not None:
+        print(f"Saved data overview figure to: {overview_saved_path}")
+    print(f"Saved metadata to: {metadata_path}")
 
 
 if __name__ == "__main__":

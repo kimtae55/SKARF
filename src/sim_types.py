@@ -52,6 +52,7 @@ class ExperimentRecord:
     prior_name: str
     rho: str
     model_name: str
+    l1_ratio: float
     best_lambda: float
     cindex_ipcw: float
     ibs: float

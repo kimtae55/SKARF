@@ -35,6 +35,7 @@ def fit_coxph_model(
     time_train: np.ndarray,
     event_train: np.ndarray,
     lam: float,
+    l1_ratio: float,
     penalty_weights: np.ndarray,
     feature_names: list[str],
     weighted: bool,
@@ -47,7 +48,7 @@ def fit_coxph_model(
     if weighted:
         penalizer = float(lam) * np.asarray(penalty_weights, dtype=float)
 
-    model = CoxPHFitter(penalizer=penalizer, l1_ratio=1.0)
+    model = CoxPHFitter(penalizer=penalizer, l1_ratio=float(l1_ratio))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         warnings.simplefilter("ignore", RuntimeWarning)

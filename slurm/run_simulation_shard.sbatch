@@ -14,7 +14,7 @@ module purge
 
 SCRATCH_ROOT="/scratch/$USER"
 PROJECT_ROOT=${PROJECT_ROOT:-${SCRATCH_ROOT}/KASurv}
-PYTHON_BIN=${PYTHON_BIN:-python}
+PYTHON_BIN=${PYTHON_BIN:-python3.12}
 RESULTS_DIR=${RESULTS_DIR:-${PROJECT_ROOT}/results}
 SHARD_COUNT=${SHARD_COUNT:?Set SHARD_COUNT before submitting.}
 TASK_ID=${SLURM_ARRAY_TASK_ID:?This script is intended for sbatch --array jobs.}

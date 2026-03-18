@@ -16,7 +16,7 @@ Example:
 Environment overrides:
   PROJECT_ROOT  Default: current repo root
   RESULTS_DIR   Default: <PROJECT_ROOT>/results
-  PYTHON_BIN    Default: python
+  PYTHON_BIN    Default: python3.12
 EOF
 }
 
@@ -40,7 +40,7 @@ SIM_ARGS=$(printf '%q ' "$@")
 
 job_id=$(sbatch --parsable \
   --array="0-$((SHARD_COUNT-1))" \
-  --export="ALL,PROJECT_ROOT=${PROJECT_ROOT},RESULTS_DIR=${RESULTS_DIR},PYTHON_BIN=${PYTHON_BIN:-python},SHARD_COUNT=${SHARD_COUNT},SIM_ARGS=${SIM_ARGS}" \
+  --export="ALL,PROJECT_ROOT=${PROJECT_ROOT},RESULTS_DIR=${RESULTS_DIR},PYTHON_BIN=${PYTHON_BIN:-python3.12},SHARD_COUNT=${SHARD_COUNT},SIM_ARGS=${SIM_ARGS}" \
   "${PROJECT_ROOT}/slurm/run_simulation_shard.sbatch")
 
 echo "Submitted shard array job: ${job_id}"

@@ -26,7 +26,7 @@ Common local runs:
 
 Shard/HPC workflow:
 1) Submit a Slurm array for the full default experiment:
-   ./scripts/submit_simulation_array.sh 32 \
+   ./submit_simulation_array.sh 32 \
      --n-grid 100,200,300,500 \
      --total-samples 1000 \
      --p-grid 70 \
@@ -45,7 +45,7 @@ Shard/HPC workflow:
      --ibs-num-times 15
 
 2) Merge shard CSVs and rebuild final outputs after jobs complete:
-   ./scripts/finalize_simulation_results.sh
+   ./finalize_simulation_results.sh
 
 How sharding works:
 - The full outer loop is the Cartesian product of (repeat, scenario).

@@ -13,14 +13,16 @@ set -euo pipefail
 module purge
 
 SCRATCH_ROOT="/scratch/$USER"
-USER_SITE="$SCRATCH_ROOT/python_userbase/lib/python3.12/site-packages"
-USER_BIN="$SCRATCH_ROOT/python_userbase/bin"
 PROJECT_ROOT=${PROJECT_ROOT:-${SCRATCH_ROOT}/KASurv}
 PYTHON_BIN=${PYTHON_BIN:-python}
 RESULTS_DIR=${RESULTS_DIR:-${PROJECT_ROOT}/results}
 SHARD_COUNT=${SHARD_COUNT:?Set SHARD_COUNT before submitting.}
 TASK_ID=${SLURM_ARRAY_TASK_ID:?This script is intended for sbatch --array jobs.}
 SIM_ARGS=${SIM_ARGS:-}
+
+PYTHON_VERSION=$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+USER_SITE="$SCRATCH_ROOT/python_userbase/lib/python${PYTHON_VERSION}/site-packages"
+USER_BIN="$SCRATCH_ROOT/python_userbase/bin"
 
 export PYTHONPATH="${USER_SITE}:${PYTHONPATH:-}"
 export PATH="${USER_BIN}:${PATH}"
@@ -35,6 +37,9 @@ echo "project_root=${PROJECT_ROOT}"
 echo "results_dir=${RESULTS_DIR}"
 echo "task_id=${TASK_ID}"
 echo "shard_count=${SHARD_COUNT}"
+echo "python_bin=${PYTHON_BIN}"
+echo "python_version=${PYTHON_VERSION}"
+echo "user_site=${USER_SITE}"
 echo "sim_args=${SIM_ARGS}"
 
 eval "${PYTHON_BIN} -u src/simulation.py \

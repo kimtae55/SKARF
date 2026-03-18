@@ -36,13 +36,17 @@ fi
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_ROOT=${PROJECT_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}
 RESULTS_DIR=${RESULTS_DIR:-${PROJECT_ROOT}/results}
-SIM_ARGS=$(printf '%q ' "$@")
+SLURM_DIR="${RESULTS_DIR}/slurm"
+mkdir -p "${SLURM_DIR}"
+ARGS_FILE="${SLURM_DIR}/simulation_args_$(date +%Y%m%d_%H%M%S)_$$.txt"
+printf '%s\0' "$@" > "${ARGS_FILE}"
 
 job_id=$(sbatch --parsable \
   --array="0-$((SHARD_COUNT-1))" \
-  --export="ALL,PROJECT_ROOT=${PROJECT_ROOT},RESULTS_DIR=${RESULTS_DIR},PYTHON_BIN=${PYTHON_BIN:-python3.12},SHARD_COUNT=${SHARD_COUNT},SIM_ARGS=${SIM_ARGS}" \
+  --export="ALL,PROJECT_ROOT=${PROJECT_ROOT},RESULTS_DIR=${RESULTS_DIR},PYTHON_BIN=${PYTHON_BIN:-python3.12},SHARD_COUNT=${SHARD_COUNT},SIM_ARGS_FILE=${ARGS_FILE}" \
   "${PROJECT_ROOT}/slurm/run_simulation_shard.sbatch")
 
 echo "Submitted shard array job: ${job_id}"
+echo "Simulation args file: ${ARGS_FILE}"
 echo "After completion, finalize with:"
 echo "python ${PROJECT_ROOT}/scripts/merge_simulation_shards.py --shards-dir ${RESULTS_DIR}/shards --output-raw-csv ${RESULTS_DIR}/simulation_raw.csv --output-summary-csv ${RESULTS_DIR}/simulation_summary.csv --output-summary-png ${RESULTS_DIR}/simulation_summary.png --output-metadata ${RESULTS_DIR}/simulation_metadata.json"

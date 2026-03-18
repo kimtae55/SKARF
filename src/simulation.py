@@ -26,17 +26,17 @@ Common local runs:
 
 Shard/HPC workflow:
 1) Submit a Slurm array for the full default experiment:
-   ./submit_simulation_array.sh 32 \
+   ./submit_simulation_array.sh 50 \
      --n-grid 100,200,300,500 \
      --total-samples 1000 \
-     --p-grid 70 \
+     --p-grid 70, 100, 200, 300, 500, 1000 \
      --s-grid 11 \
      --models cox_lasso,weibull_aft,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv \
      --rho-list 1.0,0.9,0.7,0.5 \
      --l1-ratio-grid 0.0,0.5,1.0 \
-     --lam-grid 0.001,0.01,0.1,0.5,1,5 \
+     --lam-grid 0.001,0.01,0.1,0.5,1,5,10 \
      --cv-folds 5 \
-     --n-repeats 5 \
+     --n-repeats 10 \
      --seed 42 \
      --alpha 3.0 \
      --baseline-hazard 0.001 \

@@ -26,7 +26,7 @@ Common local runs:
 
 Shard/HPC workflow:
 1) Submit a Slurm array for the full default experiment:
-   ./scripts/submit_simulation_array.sh 200 --n-grid 100,200,300,500 --total-samples 1000 --p-grid 70,100,200,300,500,1000 --s-grid 11 --models cox_lasso,weibull_aft,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv --rho-list 1.0,0.9,0.7,0.5 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --seed 42 --alpha 3.0 --baseline-hazard 0.001 --censoring-hazard 0.002 --noise-kind uniform --ibs-num-times 15
+   ./submit_simulation_array.sh 200 --inactive-beta-modes sparse,noisy --n-grid 100,200,300,500 --total-samples 1000 --p-grid 70,100,200,300,500,1000 --s-grid 11 --models cox_lasso,weibull_aft,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv --rho-list 1.0,0.9,0.7,0.5 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --seed 42 --alpha 3.0 --baseline-hazard 0.001 --censoring-hazard 0.002 --noise-kind uniform --ibs-num-times 15
 
 2) Merge shard CSVs and rebuild final outputs after jobs complete:
    RUN_DIR=/path/to/results/simulation_run_YYYYMMDD_HHMMSS ./scripts/finalize_simulation_results.sh
@@ -140,6 +140,21 @@ def parse_name_list(value: str) -> List[str]:
     return [v.strip() for v in value.split(",") if v.strip()]
 
 
+def parse_inactive_beta_modes(value: str) -> List[str]:
+    alias = {"zero": "sparse", "sparse": "sparse", "noisy": "noisy"}
+    modes: List[str] = []
+    for token in parse_name_list(value):
+        key = token.lower()
+        if key not in alias:
+            raise ValueError(f"Unsupported inactive-beta mode: {token}")
+        mode = alias[key]
+        if mode not in modes:
+            modes.append(mode)
+    if not modes:
+        raise ValueError("At least one inactive-beta mode must be provided.")
+    return modes
+
+
 def make_feature_names(p: int) -> List[str]:
     return [f"x{j}" for j in range(p)]
 
@@ -168,11 +183,13 @@ def sample_uniform_censoring(
 def generate_aft_past_design(
     rng: np.random.Generator,
     scenario: Scenario,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     # Stable sparse mixed-feature design:
     # the final 11 columns are always the active block, with 5 binary
     # categorical variables followed by 6 Gaussian numerical variables.
-    # All remaining columns are Gaussian noise with zero effect.
+    # Inactive coefficients are controlled by scenario.inactive_beta_mode:
+    #   - sparse: all inactive coefficients are exactly 0
+    #   - noisy: inactive coefficients are sampled from Unif(-0.01, 0.01)
     n_total = scenario.total_samples
     p = scenario.n_features
     if p < 11:
@@ -191,6 +208,18 @@ def generate_aft_past_design(
 
     beta = np.zeros(p, dtype=float)
     eta = np.zeros(n_total, dtype=float)
+
+    inactive_mode = scenario.inactive_beta_mode
+    if inactive_mode == "sparse":
+        inactive_beta = np.zeros(cat_start, dtype=float)
+    elif inactive_mode == "noisy":
+        inactive_beta = rng.uniform(-0.01, 0.01, size=cat_start)
+    else:
+        raise ValueError(f"Unsupported inactive-beta mode: {inactive_mode}")
+
+    if cat_start > 0:
+        beta[:cat_start] = inactive_beta
+        eta += x[:, :cat_start] @ inactive_beta
 
     categorical_effects = np.asarray([0.35, 0.50, 0.70, -0.45, -0.60], dtype=float)
     # Important predictors are exactly the final 11 columns:
@@ -222,13 +251,8 @@ def generate_aft_past_design(
         eta += coef * x[:, idx]
 
     support = np.arange(cat_start, p, dtype=int)
-    ground_truth_score = np.zeros(p, dtype=float)
-
-    categorical_strength = np.abs(categorical_effects)
-    numerical_strength = np.abs(numerical_effects)
-    active_strength = np.concatenate([categorical_strength, numerical_strength])
-    active_strength = active_strength / max(float(np.max(active_strength)), 1e-12)
-    ground_truth_score[support] = active_strength
+    ground_truth_score = np.abs(beta)
+    ground_truth_score = ground_truth_score / max(float(np.max(ground_truth_score)), 1e-12)
     return x, eta, beta, support, ground_truth_score
 
 
@@ -519,6 +543,7 @@ def build_scenarios(args: argparse.Namespace) -> List[Scenario]:
     train_grid = parse_int_list(args.n_grid)
     p_grid = parse_int_list(args.p_grid)
     s_grid = parse_int_list(args.s_grid)
+    inactive_beta_modes = parse_inactive_beta_modes(args.inactive_beta_modes)
     expected_active = 11
     if any(s != expected_active for s in s_grid):
         raise ValueError(
@@ -531,17 +556,22 @@ def build_scenarios(args: argparse.Namespace) -> List[Scenario]:
                 raise ValueError("This Cox PH simulation setup requires p >= 11.")
             if n_train >= args.total_samples:
                 continue
-            name = f"ntrain{n_train}_N{args.total_samples}_p{p}_s{expected_active}_past_aft"
-            scenarios.append(
-                Scenario(
-                    name=name,
-                    total_samples=int(args.total_samples),
-                    train_size=int(n_train),
-                    n_features=p,
-                    n_active=expected_active,
-                    covariate_kind="past_aft",
+            for inactive_beta_mode in inactive_beta_modes:
+                name = (
+                    f"ntrain{n_train}_N{args.total_samples}_p{p}_s{expected_active}"
+                    f"_past_aft_inactive_{inactive_beta_mode}"
                 )
-            )
+                scenarios.append(
+                    Scenario(
+                        name=name,
+                        total_samples=int(args.total_samples),
+                        train_size=int(n_train),
+                        n_features=p,
+                        n_active=expected_active,
+                        covariate_kind="past_aft",
+                        inactive_beta_mode=inactive_beta_mode,
+                    )
+                )
     return scenarios
 
 
@@ -568,6 +598,7 @@ def make_experiment_record(
         n_features=scenario.n_features,
         n_active=scenario.n_active,
         covariate_kind=scenario.covariate_kind,
+        inactive_beta_mode=scenario.inactive_beta_mode,
         prior_name=prior_name,
         rho=rho,
         model_name=model_name,
@@ -893,6 +924,7 @@ def summarize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         "n_features",
         "n_active",
         "covariate_kind",
+        "inactive_beta_mode",
         "prior_name",
         "rho",
         "model_name",
@@ -1125,23 +1157,29 @@ def save_summary_png(summary: pd.DataFrame, output_path: Path) -> List[Path]:
 
     setting_df = (
         summary[["n_active", "covariate_kind", "l1_ratio"]]
+        .assign(inactive_beta_mode=summary["inactive_beta_mode"])
         .drop_duplicates()
-        .sort_values(["n_active", "covariate_kind", "l1_ratio"])
+        .sort_values(["n_active", "covariate_kind", "inactive_beta_mode", "l1_ratio"])
     )
     for row in setting_df.itertuples(index=False):
         n_active = int(row.n_active)
         cov_kind = str(row.covariate_kind)
+        inactive_mode = str(row.inactive_beta_mode)
         l1_ratio = float(row.l1_ratio)
         subset = summary[
             (summary["n_active"] == n_active)
             & (summary["covariate_kind"] == cov_kind)
+            & (summary["inactive_beta_mode"] == inactive_mode)
             & (summary["l1_ratio"] == l1_ratio)
         ].copy()
         if subset.empty:
             continue
         penalty_slug = penalty_label(l1_ratio).replace(" ", "_").replace("(", "").replace(")", "").replace(".", "p")
-        setting_path = parent / f"{stem}_s{n_active}_{cov_kind}_{penalty_slug}{suffix}"
-        title_suffix = f"Setting: s={n_active}, covariance={cov_kind}, penalty={penalty_label(l1_ratio)}"
+        setting_path = parent / f"{stem}_s{n_active}_{cov_kind}_{inactive_mode}_{penalty_slug}{suffix}"
+        title_suffix = (
+            f"Setting: s={n_active}, covariance={cov_kind}, inactive={inactive_mode}, "
+            f"penalty={penalty_label(l1_ratio)}"
+        )
         save_summary_png_single(subset, setting_path, title_suffix)
         saved_paths.append(setting_path)
     return saved_paths
@@ -1259,7 +1297,8 @@ def save_data_overview_png(args: argparse.Namespace, output_path: Path) -> Path:
     fig.suptitle(
         "Synthetic Data Overview\n"
         f"N={scenario.total_samples}, p={scenario.n_features}, active set={scenario.n_active}, "
-        f"train n={scenario.train_size}, baseline hazard={args.baseline_hazard:g}, censoring hazard={args.censoring_hazard:g}",
+        f"train n={scenario.train_size}, inactive={scenario.inactive_beta_mode}, "
+        f"baseline hazard={args.baseline_hazard:g}, censoring hazard={args.censoring_hazard:g}",
         y=0.98,
     )
     fig.savefig(output_path, dpi=200, bbox_inches="tight")
@@ -1284,6 +1323,12 @@ def build_argparser() -> argparse.ArgumentParser:
         default="cox_lasso,weibull_aft,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv",
     )
     p.add_argument("--rho-list", type=str, default="1.0,0.9,0.7,0.5")
+    p.add_argument(
+        "--inactive-beta-modes",
+        type=str,
+        default="sparse",
+        help="Comma-separated inactive coefficient regimes: sparse (all zeros) and/or noisy (Unif(-0.01,0.01)).",
+    )
     p.add_argument("--l1-ratio-grid", type=str, default="0.0,0.5,1.0")
     p.add_argument("--lam-grid", type=str, default="0.001,0.01,0.1,0.5,1,5")    
     p.add_argument("--cv-folds", type=int, default=5)

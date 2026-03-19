@@ -13,6 +13,7 @@ class Scenario:
     n_features: int
     n_active: int
     covariate_kind: str
+    inactive_beta_mode: str
 
 
 @dataclass
@@ -49,6 +50,7 @@ class ExperimentRecord:
     n_features: int
     n_active: int
     covariate_kind: str
+    inactive_beta_mode: str
     prior_name: str
     rho: str
     model_name: str

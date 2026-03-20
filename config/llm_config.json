@@ -1,52 +1,194 @@
 {
   "dataset": "ADNI",
   "features": [
-    "ABETA_bl",
-    "AGE",
-    "PTGENDER",
-    "PTEDUCAT",
-    "PTETHCAT",
-    "PTRACCAT",
-    "PTMARRY",
-    "APOE4",
-    "FDG_bl",
-    "CDRSB_bl",
-    "ADAS11_bl",
-    "ADAS13_bl",
-    "MMSE_bl",
-    "RAVLT_immediate_bl",
-    "FAQ_bl",
-    "MOCA_bl",
-    "EcogPtMem_bl",
-    "EcogPtLang_bl",
-    "EcogPtVisspat_bl",
-    "EcogPtPlan_bl",
-    "EcogPtOrgan_bl",
-    "EcogPtDivatt_bl",
-    "EcogSPMem_bl",
-    "EcogPtTotal_bl",
-    "EcogSPLang_bl",
-    "EcogSPVisspat_bl",
-    "EcogSPPlan_bl",
-    "EcogSPOrgan_bl",
-    "EcogSPDivatt_bl",
-    "EcogSPTotal_bl",
-    "Ventricles_bl",
-    "Hippocampus_bl",
-    "WholeBrain_bl",
-    "Entorhinal_bl",
-    "Fusiform_bl",
-    "MidTemp_bl",
-    "ICV_bl",
-    "RAVLT_learning_bl",
-    "RAVLT_forgetting_bl",
-    "RAVLT_perc_forgetting_bl",
-    "LDELTOTAL_BL",
-    "TRABSCOR_bl",
-    "mPACCtrailsB_bl",
-    "ADASQ4_bl",
-    "PTAU_bl",
-    "TAU_bl"
+    {
+      "name": "ABETA_bl",
+      "description": "Cerebrospinal fluid amyloid-beta concentration"
+    },
+    {
+      "name": "AGE",
+      "description": "Age in years"
+    },
+    {
+      "name": "PTGENDER",
+      "description": "Sex"
+    },
+    {
+      "name": "PTEDUCAT",
+      "description": "Years of education"
+    },
+    {
+      "name": "PTETHCAT",
+      "description": "Ethnicity category"
+    },
+    {
+      "name": "PTRACCAT",
+      "description": "Race category"
+    },
+    {
+      "name": "PTMARRY",
+      "description": "Marital status"
+    },
+    {
+      "name": "APOE4",
+      "description": "Number of APOE e4 alleles"
+    },
+    {
+      "name": "FDG_bl",
+      "description": "FDG-PET hypometabolism summary in angular, temporal, and posterior cingulate regions"
+    },
+    {
+      "name": "CDRSB_bl",
+      "description": "Clinical Dementia Rating Sum of Boxes"
+    },
+    {
+      "name": "ADAS11_bl",
+      "description": "ADAS-Cog 11-item total score"
+    },
+    {
+      "name": "ADAS13_bl",
+      "description": "ADAS-Cog 13-item total score"
+    },
+    {
+      "name": "MMSE_bl",
+      "description": "Mini-Mental State Examination score"
+    },
+    {
+      "name": "RAVLT_immediate_bl",
+      "description": "Rey Auditory Verbal Learning Test immediate recall total"
+    },
+    {
+      "name": "FAQ_bl",
+      "description": "Functional Activities Questionnaire score"
+    },
+    {
+      "name": "MOCA_bl",
+      "description": "Montreal Cognitive Assessment score"
+    },
+    {
+      "name": "EcogPtMem_bl",
+      "description": "Everyday Cognition memory score"
+    },
+    {
+      "name": "EcogPtLang_bl",
+      "description": "Everyday Cognition language score"
+    },
+    {
+      "name": "EcogPtVisspat_bl",
+      "description": "Everyday Cognition visuospatial score"
+    },
+    {
+      "name": "mPACCdigit_bl",
+      "description": "Modified PACC composite using Digit Symbol Substitution"
+    },
+    {
+      "name": "EcogPtPlan_bl",
+      "description": "Everyday Cognition planning score"
+    },
+    {
+      "name": "EcogPtOrgan_bl",
+      "description": "Everyday Cognition organization score"
+    },
+    {
+      "name": "EcogPtDivatt_bl",
+      "description": "Everyday Cognition divided attention score"
+    },
+    {
+      "name": "EcogSPMem_bl",
+      "description": "Everyday Cognition memory score"
+    },
+    {
+      "name": "EcogPtTotal_bl",
+      "description": "Everyday Cognition total score"
+    },
+    {
+      "name": "EcogSPLang_bl",
+      "description": "Everyday Cognition language score"
+    },
+    {
+      "name": "EcogSPVisspat_bl",
+      "description": "Everyday Cognition visuospatial score"
+    },
+    {
+      "name": "EcogSPPlan_bl",
+      "description": "Everyday Cognition planning score"
+    },
+    {
+      "name": "EcogSPOrgan_bl",
+      "description": "Everyday Cognition organization score"
+    },
+    {
+      "name": "EcogSPDivatt_bl",
+      "description": "Everyday Cognition divided attention score"
+    },
+    {
+      "name": "EcogSPTotal_bl",
+      "description": "Everyday Cognition total score"
+    },
+    {
+      "name": "Ventricles_bl",
+      "description": "Ventricular volume from brain MRI"
+    },
+    {
+      "name": "Hippocampus_bl",
+      "description": "Hippocampal volume from brain MRI"
+    },
+    {
+      "name": "WholeBrain_bl",
+      "description": "Whole-brain volume from brain MRI"
+    },
+    {
+      "name": "Entorhinal_bl",
+      "description": "Entorhinal cortex volume from brain MRI"
+    },
+    {
+      "name": "Fusiform_bl",
+      "description": "Fusiform gyrus volume from brain MRI"
+    },
+    {
+      "name": "MidTemp_bl",
+      "description": "Middle temporal gyrus volume from brain MRI"
+    },
+    {
+      "name": "ICV_bl",
+      "description": "Intracranial volume from brain MRI"
+    },
+    {
+      "name": "RAVLT_learning_bl",
+      "description": "Rey Auditory Verbal Learning Test learning score"
+    },
+    {
+      "name": "RAVLT_forgetting_bl",
+      "description": "Rey Auditory Verbal Learning Test forgetting score"
+    },
+    {
+      "name": "RAVLT_perc_forgetting_bl",
+      "description": "Rey Auditory Verbal Learning Test percent forgetting"
+    },
+    {
+      "name": "LDELTOTAL_BL",
+      "description": "Logical Memory delayed recall total"
+    },
+    {
+      "name": "TRABSCOR_bl",
+      "description": "Trail Making Test Part B score"
+    },
+    {
+      "name": "mPACCtrailsB_bl",
+      "description": "Modified PACC composite using Trails B"
+    },
+    {
+      "name": "ADASQ4_bl",
+      "description": "ADAS delayed word recall item"
+    },
+    {
+      "name": "PTAU_bl",
+      "description": "Cerebrospinal fluid phosphorylated tau concentration"
+    },
+    {
+      "name": "TAU_bl",
+      "description": "Cerebrospinal fluid total tau concentration"
+    }
   ],
   "outcome": "Alzheimer's disease diagnosis",
   "models": [

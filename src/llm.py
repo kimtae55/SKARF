@@ -59,10 +59,9 @@ class ModelResult:
 
 @dataclass(frozen=True)
 class FeatureSpec:
-    """Feature code and human-readable description used in prompts."""
+    """Feature code used in prompts."""
 
     name: str
-    description: str
 
 
 @dataclass(frozen=True)
@@ -82,30 +81,18 @@ class RunConfig:
 
 
 def build_prompt(dataset: str, feature: FeatureSpec, outcome: str) -> str:
-    """Build a short prompt that scores a single feature."""
+    """Build a compact per-feature prompt that still gives useful guidance."""
 
     return (
-        "You are a biomedical expert assisting with penalized survival modeling.\n"
-        "\n"
-        "Background:\n"
-        f'We have a biomedical dataset named "{dataset}".\n'
-        f'We want to build a penalized survival model for the outcome "{outcome}".\n'
-        "\n"
-        "Task:\n"
-        f'Estimate the probability between 0.0 and 1.0 that the following feature is important for predicting "{outcome}".\n'
-        "Interpret 0.0 as no evidence of usefulness and 1.0 as very strong evidence of usefulness.\n"
-        "Use domain knowledge and the feature description only.\n"
-        "\n"
-        "Formatting:\n"
-        "Return exactly one valid JSON object with two keys: \"feature\" and \"probability\".\n"
-        "The \"feature\" value must repeat the feature name exactly.\n"
-        "The \"probability\" value must be a single float between 0.0 and 1.0.\n"
-        "Do not add explanations, notes, or extra text.\n"
-        "\n"
-        "Feature:\n"
-        f"{feature.name}: {feature.description}\n"
-        "\n"
-        "JSON object:"
+        "You are scoring one biomedical feature for survival modeling.\n"
+        f"Dataset: {dataset}\n"
+        f"Outcome: {outcome}\n"
+        f"Feature: {feature.name}\n"
+        "Task: estimate the probability from 0.0 to 1.0 that this feature is useful for predicting the outcome.\n"
+        "Use biomedical knowledge from the feature name only. Higher means more likely useful; lower means less likely useful.\n"
+        "If the feature name is ambiguous or unfamiliar, respond conservatively rather than guessing high.\n"
+        "Return only valid JSON with exactly these keys: "
+        f'{{"feature":"{feature.name}","probability":0.0}}'
     )
 
 
@@ -171,20 +158,14 @@ def load_config(config_path: Path) -> RunConfig:
         if isinstance(item, str):
             feature_name = str(item).strip()
             if feature_name:
-                feature_specs.append(FeatureSpec(name=feature_name, description=feature_name))
+                feature_specs.append(FeatureSpec(name=feature_name))
             continue
         if isinstance(item, dict):
             feature_name = str(item.get("name", "")).strip()
-            feature_description = str(item.get("description", "")).strip()
             if feature_name:
-                feature_specs.append(
-                    FeatureSpec(
-                        name=feature_name,
-                        description=feature_description or feature_name,
-                    )
-                )
+                feature_specs.append(FeatureSpec(name=feature_name))
             continue
-        raise TypeError("Each feature must be a string or an object with name/description.")
+        raise TypeError("Each feature must be a string or an object with key 'name'.")
     return RunConfig(
         dataset=str(payload["dataset"]).strip(),
         features=feature_specs,

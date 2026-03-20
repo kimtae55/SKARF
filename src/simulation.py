@@ -30,6 +30,8 @@ Shard/HPC workflow:
 
 2) Merge shard CSVs and rebuild final outputs after jobs complete:
    RUN_DIR=/path/to/results/simulation_run_YYYYMMDD_HHMMSS ./scripts/finalize_simulation_results.sh
+   
+   example: RUN_DIR=/scratch/tk2737/KASurv/results/simulation_run_20260319_011715 /scratch/tk2737/KASurv/scripts/finalize_simulation_results.sh
 
 How sharding works:
 - The full outer loop is the Cartesian product of (repeat, scenario).

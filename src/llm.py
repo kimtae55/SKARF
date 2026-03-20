@@ -42,14 +42,14 @@ class LoadedModel:
 
 @dataclass
 class ModelResult:
-    """Normalized result payload returned for each queried model."""
+    """Normalized result payload returned for each queried feature."""
 
     dataset: str
     model_key: str
     feature: str
     outcome: str
-    confidence: Optional[float]
-    answer: str
+    penalty_score: Optional[float]
+    response_text: str
     error: Optional[str] = None
 
 
@@ -64,52 +64,48 @@ class RunConfig:
     model_ids: Dict[str, str]
     max_length: Optional[int]
     max_new_tokens: int
+    temperature: float
     output_json: str
 
 
-def build_question(feature: str, outcome: str) -> str:
-    """Build the natural-language claim that the model should assess."""
+def format_feature_list(features: List[str]) -> str:
+    """Render the ordered feature list included in the prompt."""
+
+    return "\n".join(f"{idx}. {feature}" for idx, feature in enumerate(features, start=1))
+
+
+def build_prompt(dataset: str, features: List[str], outcome: str) -> str:
+    """Build a single ordered prompt that scores all features at once."""
 
     return (
-        f"In a survival analysis setting, is {feature} associated with increased risk, earlier onset, faster progression, "
-        f"or poorer prognosis for {outcome}?"
-    )
-
-
-def build_prompt(feature: str, outcome: str) -> str:
-    """Build an instruction prompt that requests JSON-only output."""
-
-    question = build_question(feature, outcome)
-
-    return (
-        "You are a biomedical expert.\n"
+        "You are a biomedical expert assisting with penalized survival modeling.\n"
+        "\n"
+        "Background:\n"
+        f'We have a biomedical dataset named "{dataset}" with {len(features)} candidate features.\n'
+        f'We want to build a penalized survival model for the outcome "{outcome}".\n'
+        "\n"
         "Task:\n"
-        "Answer the biomedical question below and return the answer as JSON.\n"
-        "You must answer the question itself, not describe the prompt.\n"
+        f'Assign each feature on the following list a penalty score between 0.1 and 1.0 based on its importance for predicting "{outcome}".\n'
+        "A lower penalty score, such as 0.1, indicates a feature that is highly informative for prediction.\n"
+        "A higher penalty score, such as 1.0, indicates relatively lower importance.\n"
+        "Rely only on established evidence or strong biological or clinical rationale, not speculation.\n"
         "\n"
-        "Question:\n"
-        f"{question}\n"
+        "Formatting:\n"
+        f"Return exactly {len(features)} floating-point values in the exact same order as the feature list.\n"
+        "Return exactly one valid JSON array containing only numbers.\n"
+        "Each value must be a single float between 0.1 and 1.0.\n"
+        "Do not repeat feature names.\n"
+        "Do not add explanations, notes, or extra text.\n"
         "\n"
-        "Current inputs:\n"
-        f'- feature: "{feature}"\n'
-        f'- outcome: "{outcome}"\n'
+        "Feature list:\n"
+        f"{format_feature_list(features)}\n"
         "\n"
-        "Output requirements:\n"
-        "1. Return exactly one valid JSON object.\n"
-        '2. The JSON object must contain exactly these keys: "answer" and "confidence".\n'
-        '3. First determine whether the answer is yes, no, or unknown, then set "confidence" so it is consistent with that answer.\n'
-        f'4. "answer" must be exactly 1 sentence and must follow one of these styles: "Yes, {feature} is associated with {outcome}, because {{scientific reasoning}}.", "No, {feature} is not associated with {outcome}, because {{scientific reasoning}}.", or "Unknown, current evidence is insufficient to determine whether {feature} is associated with {outcome}, because {{scientific reasoning}}." Do not repeat the question verbatim.\n'
-        '5. "confidence" must be a single number in [-1, 1] representing the answer on a signed confidence scale. Use values near 1 if the answer is yes, values near -1 if the answer is no, and values near 0 if the answer is unknown or the evidence is unclear.\n'
-        "6. Answer and confidence must be correctly reflect true facts from biomedical findings, clinical relevance, or prognostic/diagnostic relevance.\n"
-        "7. Do not justify importance by saying the feature is common in articles, frequently mentioned, or widely studied.\n"
-        '8. Double check the alignment between "answer" and "confidence".'
-        "\n"
-        "JSON Output:"
+        "JSON array:"
     )
 
 
-def normalize_answer(text: str) -> str:
-    """Normalize whitespace in the answer field without rewriting content."""
+def normalize_text(text: str) -> str:
+    """Normalize whitespace in parsed text without rewriting content."""
 
     text = " ".join(text.strip().split())
     return text
@@ -118,56 +114,48 @@ def normalize_answer(text: str) -> str:
 def strip_response_prefix(text: str) -> str:
     """Drop the echoed prompt if the model repeats the instruction template."""
 
-    marker = "### Response:"
-    if marker in text:
-        return text.split(marker, 1)[1].strip()
+    for marker in ("### Response:", "Response:", "JSON array:"):
+        if marker in text:
+            return text.split(marker, 1)[1].strip()
     return text.strip()
 
 
-def normalize_confidence(value) -> Optional[float]:
-    """Parse a numeric confidence score and clamp it to the [-1, 1] range."""
+def normalize_penalty_score(value) -> Optional[float]:
+    """Parse a numeric penalty score and clamp it to the [0.1, 1.0] range."""
 
     try:
         score = float(str(value).replace("%", "").strip())
     except (TypeError, ValueError):
         return None
-    if abs(score) > 1.0:
+    if 1.0 < score <= 100.0:
         score /= 100.0
-    return max(-1.0, min(1.0, score))
+    return max(0.1, min(1.0, score))
 
 
-def parse_llm_json(text: str) -> tuple[Optional[float], str]:
-    """Extract a confidence score and answer text from model output."""
+def parse_feature_scores(text: str, features: List[str]) -> List[tuple[Optional[float], str]]:
+    """Extract one penalty score per feature from the model output."""
 
     clean_text = strip_response_prefix(text)
-    match = re.search(r"(\{.*?\})", clean_text, flags=re.DOTALL)
-    if match:
-        try:
-            payload = json.loads(match.group(1))
-            return (
-                normalize_confidence(payload.get("confidence")),
-                normalize_answer(str(payload.get("answer", ""))),
-            )
-        except json.JSONDecodeError:
-            pass
+    array_match = re.search(r"\[[\s\S]*?\]", clean_text)
+    values: List[Optional[float]] = []
 
-    answer_match = re.search(
-        r'"answer"\s*:\s*"((?:\\.|[^"\\])*)"',
-        clean_text,
-        flags=re.DOTALL,
-    )
-    score_match = re.search(
-        r'"confidence"\s*:\s*(-?[0-9]*\.?[0-9]+)|\bconfidence\b\s*[:=]?\s*(-?[0-9]*\.?[0-9]+)',
-        clean_text,
-        flags=re.IGNORECASE,
-    )
-    answer = ""
-    if answer_match:
-        answer = normalize_answer(bytes(answer_match.group(1), "utf-8").decode("unicode_escape"))
-    score = None
-    if score_match:
-        score = normalize_confidence(score_match.group(1) or score_match.group(2))
-    return score, (answer or normalize_answer(clean_text))
+    if array_match:
+        try:
+            payload = json.loads(array_match.group(0))
+            if isinstance(payload, list):
+                values = [normalize_penalty_score(item) for item in payload]
+        except json.JSONDecodeError:
+            values = []
+
+    if not values:
+        number_matches = re.findall(r"-?[0-9]*\.?[0-9]+", clean_text)
+        values = [normalize_penalty_score(item) for item in number_matches]
+
+    results: List[tuple[Optional[float], str]] = []
+    for feature_idx in range(len(features)):
+        score = values[feature_idx] if feature_idx < len(values) else None
+        results.append((score, normalize_text(clean_text) if clean_text else ""))
+    return results
 
 
 def load_config(config_path: Path) -> RunConfig:
@@ -182,6 +170,7 @@ def load_config(config_path: Path) -> RunConfig:
         model_ids={str(k).strip(): str(v).strip() for k, v in payload["model_ids"].items()},
         max_length=(int(payload["max_length"]) if payload.get("max_length") is not None else None),
         max_new_tokens=int(payload.get("max_new_tokens", 256)),
+        temperature=float(payload.get("temperature", 0.0)),
         output_json=str(payload.get("output_json", "results/llm_apoe4.json")).strip(),
     )
 
@@ -223,12 +212,19 @@ def load_hf_causal_lm(model_key: str, model_id: str, requested_max_length: Optio
     )
 
 
-def infer_hf_causal_lm(loaded_model: LoadedModel, dataset: str, feature: str, outcome: str, max_new_tokens: int) -> ModelResult:
-    """Run one feature/outcome query against a preloaded Hugging Face causal LM."""
+def infer_hf_causal_lm(
+    loaded_model: LoadedModel,
+    dataset: str,
+    features: List[str],
+    outcome: str,
+    max_new_tokens: int,
+    temperature: float,
+) -> List[ModelResult]:
+    """Run one ordered feature-scoring prompt against a preloaded Hugging Face causal LM."""
 
     import torch
 
-    prompt = build_prompt(feature, outcome)
+    prompt = build_prompt(dataset, features, outcome)
     model_inputs = loaded_model.tokenizer([prompt], return_tensors="pt")
     prompt_tokens = int(model_inputs["input_ids"].shape[1])
     if prompt_tokens > loaded_model.max_length:
@@ -237,28 +233,42 @@ def infer_hf_causal_lm(loaded_model: LoadedModel, dataset: str, feature: str, ou
             "Shorten the prompt or increase max_length in config if the model supports it."
         )
     model_inputs = {k: v.to(loaded_model.device) for k, v in model_inputs.items()}
+    do_sample = float(temperature) > 0.0
+    generation_kwargs = {
+        "max_new_tokens": max_new_tokens,
+        "do_sample": do_sample,
+        "pad_token_id": loaded_model.tokenizer.pad_token_id,
+    }
+    if do_sample:
+        generation_kwargs["temperature"] = float(temperature)
 
     with torch.inference_mode():
         generated = loaded_model.model.generate(
             model_inputs["input_ids"],
             attention_mask=model_inputs.get("attention_mask"),
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=loaded_model.tokenizer.pad_token_id,
+            **generation_kwargs,
         )
 
     prompt_len = model_inputs["input_ids"].shape[1]
     generated_only = generated[:, prompt_len:]
     output_text = loaded_model.tokenizer.batch_decode(generated_only, skip_special_tokens=True)[0]
-    score, answer = parse_llm_json(output_text)
-    return ModelResult(
-        dataset=dataset,
-        model_key=loaded_model.model_key,
-        feature=feature,
-        outcome=outcome,
-        confidence=score,
-        answer=answer or "No answer returned.",
-    )
+    parsed_scores = parse_feature_scores(output_text, features)
+
+    results: List[ModelResult] = []
+    for feature, (score, response_text) in zip(features, parsed_scores):
+        error = None if score is not None else "Could not parse a penalty score for this feature from model output."
+        results.append(
+            ModelResult(
+                dataset=dataset,
+                model_key=loaded_model.model_key,
+                feature=feature,
+                outcome=outcome,
+                penalty_score=score,
+                response_text=response_text or normalize_text(output_text) or "No response returned.",
+                error=error,
+            )
+        )
+    return results
 
 
 def build_model_specs(config: RunConfig) -> Dict[str, ModelSpec]:
@@ -281,7 +291,7 @@ def available_loaders() -> Dict[str, Callable[[str, str, Optional[int]], LoadedM
     }
 
 
-def available_inferencers() -> Dict[str, Callable[[LoadedModel, str, str, str, int], ModelResult]]:
+def available_inferencers() -> Dict[str, Callable[[LoadedModel, str, List[str], str, int, float], List[ModelResult]]]:
     """Map runner names to inference functions over preloaded models."""
 
     return {
@@ -305,8 +315,8 @@ def load_models(config: RunConfig, model_specs: Dict[str, ModelSpec]) -> tuple[D
                     model_key=model_key,
                     feature="",
                     outcome=config.outcome,
-                    confidence=None,
-                    answer="",
+                    penalty_score=None,
+                    response_text="",
                     error=f"unsupported model key: {model_key}",
                 )
             )
@@ -322,8 +332,8 @@ def load_models(config: RunConfig, model_specs: Dict[str, ModelSpec]) -> tuple[D
                     model_key=model_key,
                     feature="",
                     outcome=config.outcome,
-                    confidence=None,
-                    answer="",
+                    penalty_score=None,
+                    response_text="",
                     error=str(exc),
                 )
             )
@@ -332,30 +342,39 @@ def load_models(config: RunConfig, model_specs: Dict[str, ModelSpec]) -> tuple[D
 
 
 def run_models(config: RunConfig, loaded_models: Dict[str, LoadedModel], load_errors: List[ModelResult]) -> List[ModelResult]:
-    """Run all requested models for each feature using preloaded model assets."""
+    """Run all requested models over the full feature list using preloaded assets."""
 
     inferencers = available_inferencers()
     results: List[ModelResult] = []
     results.extend(load_errors)
 
-    for feature in config.features:
-        for model_key in config.models:
-            loaded_model = loaded_models.get(model_key)
-            if loaded_model is None:
-                continue
+    for model_key in config.models:
+        loaded_model = loaded_models.get(model_key)
+        if loaded_model is None:
+            continue
 
-            try:
-                inferencer = inferencers[loaded_model.runner]
-                results.append(inferencer(loaded_model, config.dataset, feature, config.outcome, config.max_new_tokens))
-            except Exception as exc:
+        try:
+            inferencer = inferencers[loaded_model.runner]
+            results.extend(
+                inferencer(
+                    loaded_model,
+                    config.dataset,
+                    config.features,
+                    config.outcome,
+                    config.max_new_tokens,
+                    config.temperature,
+                )
+            )
+        except Exception as exc:
+            for feature in config.features:
                 results.append(
                     ModelResult(
                         dataset=config.dataset,
                         model_key=model_key,
                         feature=feature,
                         outcome=config.outcome,
-                        confidence=None,
-                        answer="",
+                        penalty_score=None,
+                        response_text="",
                         error=str(exc),
                     )
                 )

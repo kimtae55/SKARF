@@ -42,13 +42,13 @@ class LoadedModel:
 
 @dataclass
 class ModelResult:
-    """Normalized result payload returned for each queried feature."""
+    """Normalized result payload returned for one full model query."""
 
     dataset: str
     model_key: str
-    feature: str
+    features: List[str]
     outcome: str
-    penalty_score: Optional[float]
+    penalties: List[Optional[float]]
     response_text: str
     error: Optional[str] = None
 
@@ -85,22 +85,26 @@ def build_prompt(dataset: str, features: List[str], outcome: str) -> str:
         f'We want to build a penalized survival model for the outcome "{outcome}".\n'
         "\n"
         "Task:\n"
-        f'Assign each feature on the following list a penalty score between 0.1 and 1.0 based on its importance for predicting "{outcome}".\n'
+        f'Assign each feature on the following list a penalty score between 0.0 and 1.0 based on its importance for predicting "{outcome}".\n'
         "A lower penalty score, such as 0.1, indicates a feature that is highly informative for prediction.\n"
         "A higher penalty score, such as 1.0, indicates relatively lower importance.\n"
+        "The scores must reflect relative importance across the listed features.\n"
+        "Use lower penalties for the most important predictors and higher penalties for weaker predictors.\n"
+        "The assigned penalties should encode a feature importance ranking.\n"
+        "If multiple features are similarly important, they may be close, but not all identical.\n"
         "Rely only on established evidence or strong biological or clinical rationale, not speculation.\n"
         "\n"
         "Formatting:\n"
-        f"Return exactly {len(features)} floating-point values in the exact same order as the feature list.\n"
-        "Return exactly one valid JSON array containing only numbers.\n"
-        "Each value must be a single float between 0.1 and 1.0.\n"
-        "Do not repeat feature names.\n"
+        f"Return exactly {len(features)} floating-point penalty values in the exact same order as the feature list.\n"
+        "Return exactly one valid JSON object with two keys: \"features\" and \"penalties\".\n"
+        "The \"features\" value must repeat the feature names in the exact same order as provided.\n"
+        "The \"penalties\" value must be a JSON array of floats between 0.0 and 1.0.\n"
         "Do not add explanations, notes, or extra text.\n"
         "\n"
         "Feature list:\n"
         f"{format_feature_list(features)}\n"
         "\n"
-        "JSON array:"
+        "JSON object:"
     )
 
 
@@ -114,7 +118,7 @@ def normalize_text(text: str) -> str:
 def strip_response_prefix(text: str) -> str:
     """Drop the echoed prompt if the model repeats the instruction template."""
 
-    for marker in ("### Response:", "Response:", "JSON array:"):
+    for marker in ("### Response:", "Response:", "JSON array:", "JSON object:"):
         if marker in text:
             return text.split(marker, 1)[1].strip()
     return text.strip()
@@ -132,14 +136,30 @@ def normalize_penalty_score(value) -> Optional[float]:
     return max(0.1, min(1.0, score))
 
 
-def parse_feature_scores(text: str, features: List[str]) -> List[tuple[Optional[float], str]]:
+def parse_feature_scores(text: str, features: List[str]) -> tuple[List[Optional[float]], str]:
     """Extract one penalty score per feature from the model output."""
 
     clean_text = strip_response_prefix(text)
-    array_match = re.search(r"\[[\s\S]*?\]", clean_text)
     values: List[Optional[float]] = []
 
-    if array_match:
+    object_match = re.search(r"\{[\s\S]*\}", clean_text)
+    if object_match:
+        try:
+            payload = json.loads(object_match.group(0))
+            if isinstance(payload, dict):
+                penalties = payload.get("penalties")
+                payload_features = payload.get("features")
+                if isinstance(penalties, list):
+                    if isinstance(payload_features, list):
+                        normalized_features = [str(x).strip() for x in payload_features]
+                        if normalized_features != list(features):
+                            raise ValueError("Feature order in response does not match requested feature list.")
+                    values = [normalize_penalty_score(item) for item in penalties]
+        except (json.JSONDecodeError, ValueError):
+            values = []
+
+    array_match = re.search(r"\[[\s\S]*?\]", clean_text)
+    if (not values) and array_match:
         try:
             payload = json.loads(array_match.group(0))
             if isinstance(payload, list):
@@ -151,11 +171,31 @@ def parse_feature_scores(text: str, features: List[str]) -> List[tuple[Optional[
         number_matches = re.findall(r"-?[0-9]*\.?[0-9]+", clean_text)
         values = [normalize_penalty_score(item) for item in number_matches]
 
-    results: List[tuple[Optional[float], str]] = []
+    scores: List[Optional[float]] = []
     for feature_idx in range(len(features)):
         score = values[feature_idx] if feature_idx < len(values) else None
-        results.append((score, normalize_text(clean_text) if clean_text else ""))
-    return results
+        scores.append(score)
+    return scores, (normalize_text(clean_text) if clean_text else "")
+
+
+def validate_penalty_scores(scores: List[Optional[float]]) -> Optional[str]:
+    """Return an error string if the parsed penalty list is incomplete or degenerate."""
+
+    if any(score is None for score in scores):
+        return "Could not parse a complete penalty list from model output."
+
+    numeric_scores = [float(score) for score in scores if score is not None]
+    if not numeric_scores:
+        return "Could not parse a complete penalty list from model output."
+
+    unique_count = len({round(score, 4) for score in numeric_scores})
+    if unique_count <= 1:
+        return "Degenerate penalty list: all features received the same score."
+
+    if max(numeric_scores) - min(numeric_scores) < 0.05:
+        return "Degenerate penalty list: score range is too narrow to reflect relative importance."
+
+    return None
 
 
 def load_config(config_path: Path) -> RunConfig:
@@ -252,23 +292,19 @@ def infer_hf_causal_lm(
     prompt_len = model_inputs["input_ids"].shape[1]
     generated_only = generated[:, prompt_len:]
     output_text = loaded_model.tokenizer.batch_decode(generated_only, skip_special_tokens=True)[0]
-    parsed_scores = parse_feature_scores(output_text, features)
-
-    results: List[ModelResult] = []
-    for feature, (score, response_text) in zip(features, parsed_scores):
-        error = None if score is not None else "Could not parse a penalty score for this feature from model output."
-        results.append(
-            ModelResult(
-                dataset=dataset,
-                model_key=loaded_model.model_key,
-                feature=feature,
-                outcome=outcome,
-                penalty_score=score,
-                response_text=response_text or normalize_text(output_text) or "No response returned.",
-                error=error,
-            )
+    parsed_scores, response_text = parse_feature_scores(output_text, features)
+    error = validate_penalty_scores(parsed_scores)
+    return [
+        ModelResult(
+            dataset=dataset,
+            model_key=loaded_model.model_key,
+            features=list(features),
+            outcome=outcome,
+            penalties=parsed_scores,
+            response_text=response_text or normalize_text(output_text) or "No response returned.",
+            error=error,
         )
-    return results
+    ]
 
 
 def build_model_specs(config: RunConfig) -> Dict[str, ModelSpec]:
@@ -313,9 +349,9 @@ def load_models(config: RunConfig, model_specs: Dict[str, ModelSpec]) -> tuple[D
                 ModelResult(
                     dataset=config.dataset,
                     model_key=model_key,
-                    feature="",
+                    features=list(config.features),
                     outcome=config.outcome,
-                    penalty_score=None,
+                    penalties=[None] * len(config.features),
                     response_text="",
                     error=f"unsupported model key: {model_key}",
                 )
@@ -330,9 +366,9 @@ def load_models(config: RunConfig, model_specs: Dict[str, ModelSpec]) -> tuple[D
                 ModelResult(
                     dataset=config.dataset,
                     model_key=model_key,
-                    feature="",
+                    features=list(config.features),
                     outcome=config.outcome,
-                    penalty_score=None,
+                    penalties=[None] * len(config.features),
                     response_text="",
                     error=str(exc),
                 )
@@ -366,18 +402,17 @@ def run_models(config: RunConfig, loaded_models: Dict[str, LoadedModel], load_er
                 )
             )
         except Exception as exc:
-            for feature in config.features:
-                results.append(
-                    ModelResult(
-                        dataset=config.dataset,
-                        model_key=model_key,
-                        feature=feature,
-                        outcome=config.outcome,
-                        penalty_score=None,
-                        response_text="",
-                        error=str(exc),
-                    )
+            results.append(
+                ModelResult(
+                    dataset=config.dataset,
+                    model_key=model_key,
+                    features=list(config.features),
+                    outcome=config.outcome,
+                    penalties=[None] * len(config.features),
+                    response_text="",
+                    error=str(exc),
                 )
+            )
 
     return results
 

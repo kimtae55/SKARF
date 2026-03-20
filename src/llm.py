@@ -102,7 +102,7 @@ def build_prompt(dataset: str, features: List[FeatureSpec], outcome: str) -> str
         "Use lower penalties for the most important predictors and higher penalties for weaker predictors.\n"
         "The assigned penalties should encode a feature importance ranking.\n"
         "If multiple features are similarly important, they may be close, but not all identical.\n"
-        "Rely only on established evidence or strong biological or clinical rationale, not speculation.\n"
+        "Rely only on established evidence or strong biological or clinical rationale based on the features' descriptions.\n"
         "\n"
         "Formatting:\n"
         f"Return exactly {len(features)} floating-point penalty values in the exact same order as the feature list.\n"

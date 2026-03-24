@@ -27,7 +27,7 @@ Common local runs:
 
 Shard/HPC workflow:
 1) Submit a Slurm array for the full ADNI experiment:
-   ./scripts/submit_real_array.sh 48 --datasets adni --models coxph,weibullaft,coxph_weighted,weibullaft_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
+   ./submit_real_array.sh 48 --datasets adni --models coxph,weibullaft,coxph_weighted,weibullaft_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
 
 2) Merge shard CSVs and rebuild final outputs after jobs complete:
    sbatch slurm/finalize_real_results.sbatch /scratch/$USER/KASurv/results/real_run_YYYYMMDD_HHMMSS

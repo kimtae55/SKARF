@@ -1,24 +1,43 @@
 #!/usr/bin/env python3
 """Real-data survival benchmark entrypoint.
 
-This script evaluates survival models on real cohorts with the same metric
-stack used in the simulation benchmark:
-- IPCW concordance index
-- integrated Brier score
+This benchmark evaluates:
+1) Multiple training-size regimes via an n-grid on real cohorts.
+2) Multiple penalty types via l1-ratio grids (ridge / elastic-net / lasso).
+3) Multiple model families: Cox PH, Weibull AFT, and weighted variants.
+4) The same IPCW C-index / IBS metric stack used in simulation.
 
 Currently implemented:
-- ADNI baseline dataset: data/ADNIMERGE_baseline.csv
+- ADNI baseline dataset: data/ADNI/adni_baseline_imputed.csv
 
 Planned placeholders:
 - OASIS
 - ROSMAP
 - NACC
 
-Supported model families:
-- coxph
-- weibullaft
-- trees (placeholder)
-- deepsurv (placeholder)
+Common local runs:
+1) Full local experiment:
+   python src/real.py --datasets adni --models coxph,weibullaft,coxph_weighted,weibullaft_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
+
+2) Rebuild summary CSV from an existing raw CSV:
+   python src/real.py --summary-only
+
+3) Rebuild summary figures from an existing summary or raw CSV:
+   python src/real.py --plot-only
+
+Shard/HPC workflow:
+1) Submit a Slurm array for the full ADNI experiment:
+   ./scripts/submit_real_array.sh 48 --datasets adni --models coxph,weibullaft,coxph_weighted,weibullaft_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
+
+2) Merge shard CSVs and rebuild final outputs after jobs complete:
+   sbatch slurm/finalize_real_results.sbatch /scratch/$USER/KASurv/results/real_run_YYYYMMDD_HHMMSS
+
+How sharding works:
+- The full outer loop is the Cartesian product of (dataset, repeat, scenario).
+- shard-count is the number of partitions of that outer loop.
+- shard-index selects one partition in [0, shard-count).
+- Each shard still runs all requested models / l1-ratios for its assigned
+  (dataset, repeat, scenario) work items.
 """
 
 from __future__ import annotations
@@ -26,10 +45,13 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -92,6 +114,29 @@ class RealResult:
 
 
 RAW_FIELDNAMES = [field.name for field in RealResult.__dataclass_fields__.values()]
+
+
+def build_work_items(
+    scenarios_by_dataset: Dict[str, Sequence[RealScenario]],
+    repeat_seeds: Sequence[int],
+    dataset_order: Sequence[str],
+    shard_index: int = 0,
+    shard_count: int = 1,
+) -> List[Tuple[str, int, int, RealScenario]]:
+    if shard_count < 1:
+        raise ValueError("shard-count must be >= 1")
+    if shard_index < 0 or shard_index >= shard_count:
+        raise ValueError("shard-index must satisfy 0 <= shard-index < shard-count")
+
+    items: List[Tuple[str, int, int, RealScenario]] = []
+    flat_idx = 0
+    for rep_idx, rep_seed in enumerate(repeat_seeds):
+        for dataset_name in dataset_order:
+            for scenario in scenarios_by_dataset.get(dataset_name, []):
+                if flat_idx % shard_count == shard_index:
+                    items.append((dataset_name, rep_idx, int(rep_seed), scenario))
+                flat_idx += 1
+    return items
 
 
 class RealProgress:
@@ -702,171 +747,116 @@ def print_run_status(
     print("[run] " + " ".join(parts), file=sys.stderr, flush=True)
 
 
-def run_dataset_benchmark(
-    dataset_name: str,
-    df: pd.DataFrame,
+def run_benchmark(
+    *,
+    loaded_datasets: Dict[str, pd.DataFrame],
+    scenarios_by_dataset: Dict[str, Sequence[RealScenario]],
     args: argparse.Namespace,
     raw_output_path: Path,
     llm_penalty_records: Dict[str, LlmPenaltyRecord],
 ) -> List[RealResult]:
-    categorical_cols, numerical_cols = get_dataset_feature_schema(dataset_name, df)
-    feature_columns = list(numerical_cols) + list(categorical_cols)
-    scenarios = build_scenarios(dataset_name, df.shape[0], args)
-    if not scenarios:
-        raise ValueError(f"No valid training-size scenarios for dataset '{dataset_name}'.")
     rng_master = np.random.default_rng(args.seed)
     split_seeds = [int(x) for x in rng_master.integers(0, 2**32 - 1, size=args.n_repeats)]
+    dataset_order = parse_name_list(args.datasets)
+    work_items = build_work_items(
+        scenarios_by_dataset=scenarios_by_dataset,
+        repeat_seeds=split_seeds,
+        dataset_order=dataset_order,
+        shard_index=int(args.shard_index),
+        shard_count=int(args.shard_count),
+    )
     models = parse_name_list(args.models)
     lam_grid = sorted(set(parse_float_list(args.lam_grid)))
     l1_ratio_values = sorted(set(parse_float_list(args.l1_ratio_grid)))
-
     penalized_models = {"coxph", "weibullaft", "coxph_weighted", "weibullaft_weighted"}
-    total_runs = len(scenarios) * args.n_repeats * sum(
-        (len(l1_ratio_values) if m in penalized_models else 1) for m in models
-    )
-    progress = RealProgress(total_runs, enabled=(not args.no_progress))
+    runs_per_item = sum((len(l1_ratio_values) if m in penalized_models else 1) for m in models)
+    progress = RealProgress(len(work_items) * runs_per_item, enabled=(not args.no_progress))
     records: List[RealResult] = []
-    llm_record = llm_penalty_records.get(normalize_dataset_name(dataset_name))
 
     try:
-        for split_idx, split_seed in enumerate(split_seeds):
-            for scenario_idx, scenario in enumerate(scenarios):
-                split_tag = split_idx * len(scenarios) + scenario_idx
-                rng = np.random.default_rng(split_seed + scenario_idx)
-                train_idx, test_idx = split_train_test_indices(df.shape[0], scenario.train_size, rng)
-                train_df = df.iloc[train_idx].reset_index(drop=True)
-                test_df = df.iloc[test_idx].reset_index(drop=True)
-                if train_df["event"].sum() == 0 or test_df["event"].sum() == 0:
-                    for model_name in models:
-                        progress.update(len(l1_ratio_values) if model_name in penalized_models else 1)
-                    continue
+        for dataset_name, split_idx, split_seed, scenario in work_items:
+            df = loaded_datasets[dataset_name]
+            categorical_cols, numerical_cols = get_dataset_feature_schema(dataset_name, df)
+            feature_columns = list(numerical_cols) + list(categorical_cols)
+            llm_record = llm_penalty_records.get(normalize_dataset_name(dataset_name))
+            scenario_idx = next(
+                idx for idx, current in enumerate(scenarios_by_dataset[dataset_name]) if current.name == scenario.name
+            )
+            split_tag = split_idx * len(scenarios_by_dataset[dataset_name]) + scenario_idx
+            rng = np.random.default_rng(split_seed + scenario_idx)
+            train_idx, test_idx = split_train_test_indices(df.shape[0], scenario.train_size, rng)
+            train_df = df.iloc[train_idx].reset_index(drop=True)
+            test_df = df.iloc[test_idx].reset_index(drop=True)
+            if train_df["event"].sum() == 0 or test_df["event"].sum() == 0:
+                progress.update(runs_per_item)
+                continue
 
-                x_train, x_test, feature_names, feature_sources = preprocess_train_test(
-                    train_df,
-                    test_df,
-                    categorical_cols,
-                    numerical_cols,
-                )
-                t_train = train_df["duration"].to_numpy(dtype=float)
-                e_train = train_df["event"].to_numpy(dtype=bool)
-                t_test = test_df["duration"].to_numpy(dtype=float)
-                e_test = test_df["event"].to_numpy(dtype=bool)
-                time_grid = evaluation_time_grid(t_train, e_train, t_test, args.ibs_num_times)
-                penalty_weights: Optional[np.ndarray] = None
-                if llm_record is not None:
-                    penalty_weights = build_penalty_vector(feature_columns, feature_sources, llm_record)
+            x_train, x_test, feature_names, feature_sources = preprocess_train_test(
+                train_df,
+                test_df,
+                categorical_cols,
+                numerical_cols,
+            )
+            t_train = train_df["duration"].to_numpy(dtype=float)
+            e_train = train_df["event"].to_numpy(dtype=bool)
+            t_test = test_df["duration"].to_numpy(dtype=float)
+            e_test = test_df["event"].to_numpy(dtype=bool)
+            time_grid = evaluation_time_grid(t_train, e_train, t_test, args.ibs_num_times)
+            penalty_weights: Optional[np.ndarray] = None
+            if llm_record is not None:
+                penalty_weights = build_penalty_vector(feature_columns, feature_sources, llm_record)
 
-                for model_name in models:
-                    if model_name in penalized_models:
-                        for l1_ratio in l1_ratio_values:
-                            best_lambda: Optional[float] = None
-                            try:
-                                model_penalty_weights = penalty_weights if model_name.endswith("_weighted") else None
-                                if model_name.endswith("_weighted") and llm_record is None:
-                                    raise ValueError(
-                                        f"No LLM penalty record found for dataset '{dataset_name}' in {args.llm_results_path}."
-                                    )
-                                best_lambda = tune_lambda_real(
-                                    model_name=model_name,
-                                    x_train=x_train,
-                                    time_train=t_train,
-                                    event_train=e_train,
-                                    l1_ratio=float(l1_ratio),
-                                    feature_names=feature_names,
-                                    penalty_weights=model_penalty_weights,
-                                    lam_grid=lam_grid,
-                                    cv_folds=args.cv_folds,
-                                    ibs_num_times=args.ibs_num_times,
-                                    rng=np.random.default_rng(rng.integers(0, 2**32 - 1)),
-                                )
-                                fitted = fit_real_model(
-                                    model_name,
-                                    x_train,
-                                    t_train,
-                                    e_train,
-                                    lam=best_lambda,
-                                    l1_ratio=float(l1_ratio),
-                                    feature_names=feature_names,
-                                    penalty_weights=model_penalty_weights,
-                                )
-                                cindex, ibs = evaluate_model(
-                                    fitted,
-                                    x_train,
-                                    t_train,
-                                    e_train,
-                                    x_test,
-                                    t_test,
-                                    e_test,
-                                    time_grid,
-                                )
-                                record = make_result(
-                                    dataset=dataset_name,
-                                    scenario=scenario.name,
-                                    split=split_tag,
-                                    seed=split_seed,
-                                    model_name=model_name,
-                                    l1_ratio=float(l1_ratio),
-                                    best_lambda=best_lambda,
-                                    cindex_ipcw=cindex,
-                                    ibs=ibs,
-                                    n_train=train_df.shape[0],
-                                    n_test=test_df.shape[0],
-                                    n_features=len(feature_names),
-                                    n_events_train=int(e_train.sum()),
-                                    n_events_test=int(e_test.sum()),
-                                    status="ok",
-                                )
-                            except Exception as exc:
-                                record = make_result(
-                                    dataset=dataset_name,
-                                    scenario=scenario.name,
-                                    split=split_tag,
-                                    seed=split_seed,
-                                    model_name=model_name,
-                                    l1_ratio=float(l1_ratio),
-                                    best_lambda=None,
-                                    cindex_ipcw=float("nan"),
-                                    ibs=float("nan"),
-                                    n_train=train_df.shape[0],
-                                    n_test=test_df.shape[0],
-                                    n_features=len(feature_names),
-                                    n_events_train=int(e_train.sum()),
-                                    n_events_test=int(e_test.sum()),
-                                    status="error",
-                                    error=f"{type(exc).__name__}: {str(exc)}",
-                                )
-                            used_lambda = float(best_lambda) if "best_lambda" in locals() and best_lambda is not None else float(lam_grid[-1])
-                            print_run_status(
-                                scenario=scenario,
-                                model_name=model_name,
-                                l1_ratio=float(l1_ratio),
-                                used_lambda=used_lambda,
-                                converged=(record.status == "ok"),
-                            )
-                            records.append(record)
-                            append_record_csv(record, raw_output_path)
-                            progress.update()
-                    else:
+            for model_name in models:
+                if model_name in penalized_models:
+                    for l1_ratio in l1_ratio_values:
+                        best_lambda: Optional[float] = None
                         try:
+                            model_penalty_weights = penalty_weights if model_name.endswith("_weighted") else None
+                            if model_name.endswith("_weighted") and llm_record is None:
+                                raise ValueError(
+                                    f"No LLM penalty record found for dataset '{dataset_name}' in {args.llm_results_path}."
+                                )
+                            best_lambda = tune_lambda_real(
+                                model_name=model_name,
+                                x_train=x_train,
+                                time_train=t_train,
+                                event_train=e_train,
+                                l1_ratio=float(l1_ratio),
+                                feature_names=feature_names,
+                                penalty_weights=model_penalty_weights,
+                                lam_grid=lam_grid,
+                                cv_folds=args.cv_folds,
+                                ibs_num_times=args.ibs_num_times,
+                                rng=np.random.default_rng(rng.integers(0, 2**32 - 1)),
+                            )
                             fitted = fit_real_model(
                                 model_name,
                                 x_train,
                                 t_train,
                                 e_train,
-                                lam=None,
-                                l1_ratio=None,
+                                lam=best_lambda,
+                                l1_ratio=float(l1_ratio),
                                 feature_names=feature_names,
-                                penalty_weights=None,
+                                penalty_weights=model_penalty_weights,
                             )
-                            cindex, ibs = evaluate_model(fitted, x_train, t_train, e_train, x_test, t_test, e_test, time_grid)
+                            cindex, ibs = evaluate_model(
+                                fitted,
+                                x_train,
+                                t_train,
+                                e_train,
+                                x_test,
+                                t_test,
+                                e_test,
+                                time_grid,
+                            )
                             record = make_result(
                                 dataset=dataset_name,
                                 scenario=scenario.name,
                                 split=split_tag,
                                 seed=split_seed,
                                 model_name=model_name,
-                                l1_ratio=None,
-                                best_lambda=None,
+                                l1_ratio=float(l1_ratio),
+                                best_lambda=best_lambda,
                                 cindex_ipcw=cindex,
                                 ibs=ibs,
                                 n_train=train_df.shape[0],
@@ -883,7 +873,7 @@ def run_dataset_benchmark(
                                 split=split_tag,
                                 seed=split_seed,
                                 model_name=model_name,
-                                l1_ratio=None,
+                                l1_ratio=float(l1_ratio),
                                 best_lambda=None,
                                 cindex_ipcw=float("nan"),
                                 ibs=float("nan"),
@@ -895,9 +885,69 @@ def run_dataset_benchmark(
                                 status="error",
                                 error=f"{type(exc).__name__}: {str(exc)}",
                             )
+                        used_lambda = float(best_lambda) if best_lambda is not None else float(lam_grid[-1])
+                        print_run_status(
+                            scenario=scenario,
+                            model_name=model_name,
+                            l1_ratio=float(l1_ratio),
+                            used_lambda=used_lambda,
+                            converged=(record.status == "ok"),
+                        )
                         records.append(record)
                         append_record_csv(record, raw_output_path)
                         progress.update()
+                else:
+                    try:
+                        fitted = fit_real_model(
+                            model_name,
+                            x_train,
+                            t_train,
+                            e_train,
+                            lam=None,
+                            l1_ratio=None,
+                            feature_names=feature_names,
+                            penalty_weights=None,
+                        )
+                        cindex, ibs = evaluate_model(fitted, x_train, t_train, e_train, x_test, t_test, e_test, time_grid)
+                        record = make_result(
+                            dataset=dataset_name,
+                            scenario=scenario.name,
+                            split=split_tag,
+                            seed=split_seed,
+                            model_name=model_name,
+                            l1_ratio=None,
+                            best_lambda=None,
+                            cindex_ipcw=cindex,
+                            ibs=ibs,
+                            n_train=train_df.shape[0],
+                            n_test=test_df.shape[0],
+                            n_features=len(feature_names),
+                            n_events_train=int(e_train.sum()),
+                            n_events_test=int(e_test.sum()),
+                            status="ok",
+                        )
+                    except Exception as exc:
+                        record = make_result(
+                            dataset=dataset_name,
+                            scenario=scenario.name,
+                            split=split_tag,
+                            seed=split_seed,
+                            model_name=model_name,
+                            l1_ratio=None,
+                            best_lambda=None,
+                            cindex_ipcw=float("nan"),
+                            ibs=float("nan"),
+                            n_train=train_df.shape[0],
+                            n_test=test_df.shape[0],
+                            n_features=len(feature_names),
+                            n_events_train=int(e_train.sum()),
+                            n_events_test=int(e_test.sum()),
+                            status="error",
+                            error=f"{type(exc).__name__}: {str(exc)}",
+                        )
+                    records.append(record)
+                    append_record_csv(record, raw_output_path)
+                    progress.update()
     finally:
         progress.close()
 
@@ -916,6 +966,11 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--ibs-num-times", type=int, default=15)
     p.add_argument("--llm-results-path", type=str, default="results/llm_results.json")
+    p.add_argument("--raw-only", action="store_true")
+    p.add_argument("--summary-only", action="store_true")
+    p.add_argument("--plot-only", action="store_true")
+    p.add_argument("--shard-index", type=int, default=0)
+    p.add_argument("--shard-count", type=int, default=1)
     p.add_argument("--no-progress", action="store_true")
     p.add_argument("--output-raw-csv", type=str, default="results/real_raw.csv")
     p.add_argument("--output-summary-csv", type=str, default="results/real_summary.csv")
@@ -941,12 +996,41 @@ def main() -> None:
     print(f"  metadata: {metadata_path}")
     print(f"  llm_results: {llm_results_path}")
 
+    if args.summary_only:
+        if not raw_path.exists():
+            raise FileNotFoundError("No existing raw CSV found for --summary-only.")
+        summary = summarize_dataframe(pd.read_csv(raw_path))
+        save_summary_csv(summary, summary_path)
+        save_metadata(
+            {
+                "summary_only": True,
+                "source_raw_csv": str(raw_path),
+                "shard_index": int(args.shard_index),
+                "shard_count": int(args.shard_count),
+            },
+            metadata_path,
+        )
+        print(f"Saved summary to: {summary_path}")
+        print(f"Saved metadata to: {metadata_path}")
+        return
+
+    if args.plot_only:
+        if summary_path.exists():
+            summary = pd.read_csv(summary_path)
+        elif raw_path.exists():
+            summary = summarize_dataframe(pd.read_csv(raw_path))
+        else:
+            raise FileNotFoundError("No existing summary or raw CSV found for --plot-only.")
+        saved_pngs = save_summary_png(summary, png_path)
+        for path in saved_pngs:
+            print(f"Saved summary figure to: {path}")
+        return
+
     if raw_path.exists():
         raw_path.unlink()
     initialize_raw_csv(raw_path)
 
     requested_datasets = parse_name_list(args.datasets)
-    records: List[RealResult] = []
     metadata: Dict[str, object] = {
         "seed": int(args.seed),
         "datasets": {},
@@ -957,10 +1041,14 @@ def main() -> None:
         "cv_folds": int(args.cv_folds),
         "n_repeats": int(args.n_repeats),
         "llm_results_path": str(llm_results_path),
+        "shard_index": int(args.shard_index),
+        "shard_count": int(args.shard_count),
     }
     llm_penalty_records = load_llm_penalty_records(llm_results_path)
     metadata["llm_penalty_datasets"] = sorted(llm_penalty_records.keys())
 
+    loaded_datasets: Dict[str, pd.DataFrame] = {}
+    scenarios_by_dataset: Dict[str, List[RealScenario]] = {}
     for dataset_name in requested_datasets:
         path_attr = f"{dataset_name}_path"
         if not hasattr(args, path_attr):
@@ -969,11 +1057,12 @@ def main() -> None:
         metadata["datasets"][dataset_name] = {"path": str(dataset_path)}
         try:
             df = load_real_dataset(dataset_name, dataset_path)
-            dataset_records = run_dataset_benchmark(dataset_name, df, args, raw_path, llm_penalty_records)
-            records.extend(dataset_records)
+            loaded_datasets[dataset_name] = df
+            scenarios_by_dataset[dataset_name] = build_scenarios(dataset_name, df.shape[0], args)
             metadata["datasets"][dataset_name]["status"] = "loaded"
             metadata["datasets"][dataset_name]["n_rows"] = int(df.shape[0])
             metadata["datasets"][dataset_name]["n_columns"] = int(df.shape[1])
+            metadata["datasets"][dataset_name]["n_scenarios"] = int(len(scenarios_by_dataset[dataset_name]))
             if normalize_dataset_name(dataset_name) in llm_penalty_records:
                 metadata["datasets"][dataset_name]["llm_model_key"] = llm_penalty_records[
                     normalize_dataset_name(dataset_name)
@@ -982,6 +1071,20 @@ def main() -> None:
             metadata["datasets"][dataset_name]["status"] = "error"
             metadata["datasets"][dataset_name]["error"] = f"{type(exc).__name__}: {str(exc)}"
             print(f"[dataset error] {dataset_name}: {type(exc).__name__}: {exc}")
+
+    records = run_benchmark(
+        loaded_datasets=loaded_datasets,
+        scenarios_by_dataset=scenarios_by_dataset,
+        args=args,
+        raw_output_path=raw_path,
+        llm_penalty_records=llm_penalty_records,
+    )
+
+    if args.raw_only:
+        save_metadata(metadata, metadata_path)
+        print(f"Saved raw results to: {raw_path}")
+        print(f"Saved metadata to: {metadata_path}")
+        return
 
     if raw_path.exists() and raw_path.stat().st_size > 0:
         summary = summarize_dataframe(pd.read_csv(raw_path))

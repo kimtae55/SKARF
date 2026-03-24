@@ -50,9 +50,7 @@ class ModelResult:
     model_key: str
     features: List[str]
     outcome: str
-    penalties: List[float]
-    probabilities: List[float]
-    admissions: List[int]
+    scores: List[float]
     response_text: str
     error: Optional[str] = None
 
@@ -224,14 +222,12 @@ def infer_hf_causal_lm(
     outcome: str,
     max_new_tokens: int,
     temperature: float,
-    rng: np.random.Generator,
 ) -> List[ModelResult]:
-    """Run one short prompt per feature and convert probabilities to sparse penalties."""
+    """Run one short prompt per feature and return usefulness scores."""
 
     import torch
 
-    probabilities: List[float] = []
-    admissions: List[int] = []
+    scores: List[float] = []
     response_blocks: List[str] = []
     error_messages: List[str] = []
 
@@ -267,12 +263,9 @@ def infer_hf_causal_lm(
         if probability is None:
             probability = 0.0
             error_messages.append(f"{feature.name}: could not parse probability")
-        admitted = int(rng.binomial(1, probability))
-        probabilities.append(float(probability))
-        admissions.append(admitted)
+        scores.append(float(probability))
         response_blocks.append(f"{feature.name}: {response_text or normalize_text(output_text) or 'No response returned.'}")
 
-    penalties = [float(1 - admitted) for admitted in admissions]
     error = "; ".join(error_messages) if error_messages else None
     return [
         ModelResult(
@@ -280,9 +273,7 @@ def infer_hf_causal_lm(
             model_key=loaded_model.model_key,
             features=[feature.name for feature in features],
             outcome=outcome,
-            penalties=penalties,
-            probabilities=probabilities,
-            admissions=admissions,
+            scores=scores,
             response_text="\n".join(response_blocks),
             error=error,
         )
@@ -309,7 +300,7 @@ def available_loaders() -> Dict[str, Callable[[str, str, Optional[int]], LoadedM
     }
 
 
-def available_inferencers() -> Dict[str, Callable[[LoadedModel, str, List[FeatureSpec], str, int, float, np.random.Generator], List[ModelResult]]]:
+def available_inferencers() -> Dict[str, Callable[[LoadedModel, str, List[FeatureSpec], str, int, float], List[ModelResult]]]:
     """Map runner names to inference functions over preloaded models."""
 
     return {
@@ -333,9 +324,7 @@ def load_models(config: RunConfig, model_specs: Dict[str, ModelSpec]) -> tuple[D
                     model_key=model_key,
                     features=[feature.name for feature in config.features],
                     outcome=config.outcome,
-                    penalties=[1.0] * len(config.features),
-                    probabilities=[0.0] * len(config.features),
-                    admissions=[0] * len(config.features),
+                    scores=[0.0] * len(config.features),
                     response_text="",
                     error=f"unsupported model key: {model_key}",
                 )
@@ -352,9 +341,7 @@ def load_models(config: RunConfig, model_specs: Dict[str, ModelSpec]) -> tuple[D
                     model_key=model_key,
                     features=[feature.name for feature in config.features],
                     outcome=config.outcome,
-                    penalties=[1.0] * len(config.features),
-                    probabilities=[0.0] * len(config.features),
-                    admissions=[0] * len(config.features),
+                    scores=[0.0] * len(config.features),
                     response_text="",
                     error=str(exc),
                 )
@@ -369,8 +356,6 @@ def run_models(config: RunConfig, loaded_models: Dict[str, LoadedModel], load_er
     inferencers = available_inferencers()
     results: List[ModelResult] = []
     results.extend(load_errors)
-    rng = np.random.default_rng(config.seed)
-
     for model_key in config.models:
         loaded_model = loaded_models.get(model_key)
         if loaded_model is None:
@@ -386,7 +371,6 @@ def run_models(config: RunConfig, loaded_models: Dict[str, LoadedModel], load_er
                     config.outcome,
                     config.max_new_tokens,
                     config.temperature,
-                    rng,
                 )
             )
         except Exception as exc:
@@ -396,9 +380,7 @@ def run_models(config: RunConfig, loaded_models: Dict[str, LoadedModel], load_er
                     model_key=model_key,
                     features=[feature.name for feature in config.features],
                     outcome=config.outcome,
-                    penalties=[1.0] * len(config.features),
-                    probabilities=[0.0] * len(config.features),
-                    admissions=[0] * len(config.features),
+                    scores=[0.0] * len(config.features),
                     response_text="",
                     error=str(exc),
                 )

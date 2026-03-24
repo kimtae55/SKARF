@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
@@ -48,7 +49,7 @@ DEFAULT_DATASET_PATHS: Dict[str, str] = {
     "nacc": "data/NACC_baseline.csv",
 }
 
-ADNI_LABEL_COLUMNS = {"duration", "event"}
+ADNI_LABEL_COLUMNS = {"PTID", "duration", "event"}
 ADNI_CATEGORICAL_COLUMNS = ["PTGENDER", "PTETHCAT", "PTRACCAT", "PTMARRY"]
 
 
@@ -57,6 +58,7 @@ class LlmPenaltyRecord:
     dataset: str
     model_key: str
     features: List[str]
+    scores: List[float]
     penalties: List[float]
     error: str
 
@@ -375,31 +377,50 @@ def load_llm_penalty_records(path: Path) -> Dict[str, LlmPenaltyRecord]:
         if not dataset_name:
             continue
         raw_features = item.get("features", [])
+        raw_scores = item.get("scores", item.get("probabilities", []))
         raw_penalties = item.get("penalties", [])
         if not isinstance(raw_features, list):
             raw_features = []
+        if not isinstance(raw_scores, list):
+            raw_scores = []
         if not isinstance(raw_penalties, list):
             raw_penalties = []
 
         features = [str(x).strip() for x in raw_features if str(x).strip()]
+        scores: List[float] = []
         penalties: List[float] = []
         for idx in range(len(features)):
-            if idx < len(raw_penalties):
+            if idx < len(raw_scores):
+                value = raw_scores[idx]
+                try:
+                    score = float(value)
+                except (TypeError, ValueError):
+                    score = 0.0
+                if not np.isfinite(score):
+                    score = 0.0
+                score = max(0.0, min(1.0, float(score)))
+                penalty = 1.0 - score
+            elif idx < len(raw_penalties):
                 value = raw_penalties[idx]
                 try:
                     penalty = float(value)
                 except (TypeError, ValueError):
                     penalty = 1.0
+                if not np.isfinite(penalty):
+                    penalty = 1.0
+                penalty = max(0.0, min(1.0, float(penalty)))
+                score = 1.0 - penalty
             else:
+                score = 0.0
                 penalty = 1.0
-            if not np.isfinite(penalty):
-                penalty = 1.0
+            scores.append(float(score))
             penalties.append(float(penalty))
 
         records[dataset_name] = LlmPenaltyRecord(
             dataset=dataset_name,
             model_key=str(item.get("model_key", "")).strip(),
             features=features,
+            scores=scores,
             penalties=penalties,
             error=str(item.get("error", "") or ""),
         )
@@ -663,6 +684,24 @@ def build_scenarios(dataset_name: str, n_total: int, args: argparse.Namespace) -
     return scenarios
 
 
+def print_run_status(
+    *,
+    scenario: RealScenario,
+    model_name: str,
+    l1_ratio: float,
+    used_lambda: float,
+    converged: bool,
+) -> None:
+    parts = [
+        f"scenario={scenario.name}",
+        f"model={model_name}",
+        f"l1_ratio={l1_ratio:.2f}",
+        f"lambda={used_lambda:g}",
+        f"converged={'yes' if converged else 'no'}",
+    ]
+    print("[run] " + " ".join(parts), file=sys.stderr, flush=True)
+
+
 def run_dataset_benchmark(
     dataset_name: str,
     df: pd.DataFrame,
@@ -720,6 +759,7 @@ def run_dataset_benchmark(
                 for model_name in models:
                     if model_name in penalized_models:
                         for l1_ratio in l1_ratio_values:
+                            best_lambda: Optional[float] = None
                             try:
                                 model_penalty_weights = penalty_weights if model_name.endswith("_weighted") else None
                                 if model_name.endswith("_weighted") and llm_record is None:
@@ -795,6 +835,14 @@ def run_dataset_benchmark(
                                     status="error",
                                     error=f"{type(exc).__name__}: {str(exc)}",
                                 )
+                            used_lambda = float(best_lambda) if "best_lambda" in locals() and best_lambda is not None else float(lam_grid[-1])
+                            print_run_status(
+                                scenario=scenario,
+                                model_name=model_name,
+                                l1_ratio=float(l1_ratio),
+                                used_lambda=used_lambda,
+                                converged=(record.status == "ok"),
+                            )
                             records.append(record)
                             append_record_csv(record, raw_output_path)
                             progress.update()

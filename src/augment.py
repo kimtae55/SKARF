@@ -8,8 +8,6 @@ from sim_types import PriorSpec
 def build_prior_specs() -> list[PriorSpec]:
     return [
         PriorSpec(name="float_with_uncertainty", uses_uncertainty=True, kind="float_score"),
-        PriorSpec(name="rank_with_uncertainty", uses_uncertainty=True, kind="rank"),
-        PriorSpec(name="rank_without_uncertainty", uses_uncertainty=False, kind="rank"),
     ]
 
 

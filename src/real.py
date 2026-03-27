@@ -4,20 +4,18 @@
 This benchmark evaluates:
 1) Multiple training-size regimes via an n-grid on real cohorts.
 2) Multiple penalty types via l1-ratio grids (ridge / elastic-net / lasso).
-3) Multiple model families: Cox PH, Weibull AFT, and weighted variants.
+3) Multiple model families: Cox PH, Weibull AFT, and tree-based survival
+   models, together with adaptive-lasso and weighted variants where available.
 4) The same IPCW C-index / IBS metric stack used in simulation.
 
 Currently implemented:
 - ADNI baseline dataset: data/ADNI/adni_baseline_imputed.csv
-
-Planned placeholders:
-- OASIS
-- ROSMAP
-- NACC
+- METABRIC baseline dataset: data/METABRIC/metabric_baseline_imputed.csv
+- NKI70 baseline dataset: data/NKI70/nki70_baseline.csv
 
 Common local runs:
 1) Full local experiment:
-   python src/real.py --datasets adni --models coxph,weibullaft,coxph_weighted,weibullaft_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
+   python src/real.py --datasets adni --models coxph,coxph_adaptive_lasso,weibullaft,weibullaft_adaptive_lasso,coxph_weighted,weibullaft_weighted,trees,trees_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
 
 2) Rebuild summary CSV from an existing raw CSV:
    python src/real.py --summary-only
@@ -27,7 +25,7 @@ Common local runs:
 
 Shard/HPC workflow:
 1) Submit a Slurm array for the full ADNI experiment:
-   ./submit_real_array.sh 48 --datasets adni --models coxph,weibullaft,coxph_weighted,weibullaft_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
+   ./submit_real_array.sh 48 --datasets adni --models coxph,coxph_adaptive_lasso,weibullaft,weibullaft_adaptive_lasso,coxph_weighted,weibullaft_weighted,trees,trees_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
 
 2) Merge shard CSVs and rebuild final outputs after jobs complete:
    sbatch slurm/finalize_real_results.sbatch /scratch/$USER/KASurv/results/real_run_YYYYMMDD_HHMMSS
@@ -48,6 +46,7 @@ import json
 import os
 import sys
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -57,18 +56,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from coxph import fit_coxph_model
-from deepsurv import fit_deepsurv_model
+from coxph import fit_coxph_adaptive_lasso_model, fit_coxph_model
+from forest import fit_tree_survival_model
 from simulation import evaluate_model, evaluation_time_grid, kfold_indices, standardize_train_test
-from trees import fit_tree_survival_model
-from weibullaft import fit_weibullaft_model
+from weibullaft import fit_weibullaft_adaptive_lasso_model, fit_weibullaft_model
 
 
 DEFAULT_DATASET_PATHS: Dict[str, str] = {
     "adni": "data/ADNI/adni_baseline_imputed.csv",
-    "oasis": "data/OASIS_baseline.csv",
-    "rosmap": "data/ROSMAP_baseline.csv",
-    "nacc": "data/NACC_baseline.csv",
+    "metabric": "data/METABRIC/metabric_baseline_imputed.csv",
+    "nki70": "data/NKI70/nki70_baseline.csv",
 }
 
 ADNI_LABEL_COLUMNS = {"PTID", "duration", "event"}
@@ -231,17 +228,17 @@ def family_label(model_name: str) -> str:
         return "Cox"
     if model_name.startswith("weibullaft"):
         return "Weibull AFT"
-    if model_name == "trees":
+    if model_name.startswith("trees"):
         return "Trees"
-    if model_name == "deepsurv":
-        return "DeepSurv"
     return model_name
 
 
 def method_label(model_name: str) -> str:
+    if "adaptive_lasso" in model_name:
+        return "adaptive_lasso"
     if model_name.endswith("_weighted"):
         return "weighted"
-    if model_name in {"coxph", "weibullaft"}:
+    if model_name in {"coxph", "weibullaft", "trees"}:
         return "baseline"
     return model_name
 
@@ -251,6 +248,8 @@ def method_style(method: str) -> tuple[str, str]:
         return "#2c7fb8", "-"
     if method == "weighted":
         return "#d95f0e", "-"
+    if method == "adaptive_lasso":
+        return "#238443", "--"
     return "#636363", "--"
 
 
@@ -278,7 +277,7 @@ def save_summary_png_single(summary: pd.DataFrame, output_path: Path, title_suff
         axes = np.asarray([axes])
 
     legend_handles = {}
-    method_order = ["baseline", "weighted", "trees", "deepsurv"]
+    method_order = ["baseline", "adaptive_lasso", "weighted"]
 
     for row_idx, family in enumerate(families):
         family_df = plot_df[plot_df["family"] == family]
@@ -384,22 +383,26 @@ def get_dataset_feature_schema(dataset_name: str, df: pd.DataFrame) -> tuple[Lis
     return categorical_cols, numerical_cols
 
 
-def load_placeholder_dataset(dataset_name: str, path: Path) -> pd.DataFrame:
+def load_generic_survival_csv(dataset_name: str, path: Path) -> pd.DataFrame:
     if not path.exists():
-        raise FileNotFoundError(
-            f"{dataset_name.upper()} dataset file not found at {path}. "
-            f"Add the file and implement its schema-specific loader in src/real.py."
-        )
-    raise NotImplementedError(
-        f"{dataset_name.upper()} loader placeholder reached. "
-        f"File exists at {path}, but schema-specific preprocessing is not implemented yet."
-    )
+        raise FileNotFoundError(f"{dataset_name.upper()} dataset file not found at {path}.")
+    df = pd.read_csv(path, low_memory=False)
+    df = df.loc[:, ~df.columns.str.startswith("Unnamed:")].copy()
+    required = {"duration", "event"}
+    missing = required.difference(df.columns)
+    if missing:
+        raise ValueError(f"{dataset_name.upper()} file is missing required columns: {sorted(missing)}")
+    df["duration"] = pd.to_numeric(df["duration"], errors="coerce")
+    df["event"] = pd.to_numeric(df["event"], errors="coerce").astype(int)
+    return df
 
 
 def load_real_dataset(dataset_name: str, path: Path) -> pd.DataFrame:
     if dataset_name == "adni":
         return load_adni_baseline(path)
-    return load_placeholder_dataset(dataset_name, path)
+    if dataset_name in {"metabric", "nki70"}:
+        return load_generic_survival_csv(dataset_name, path)
+    raise ValueError(f"Unsupported dataset: {dataset_name}")
 
 
 def normalize_dataset_name(name: str) -> str:
@@ -580,6 +583,15 @@ def fit_real_model(
             feature_names=list(feature_names),
             weighted=(model_name == "coxph_weighted"),
         )
+    if model_name == "coxph_adaptive_lasso":
+        assert lam is not None
+        return fit_coxph_adaptive_lasso_model(
+            x_train=x_train,
+            time_train=time_train,
+            event_train=event_train,
+            lam=float(lam),
+            feature_names=list(feature_names),
+        )
     if model_name in {"weibullaft", "weibullaft_weighted"}:
         assert lam is not None and l1_ratio is not None
         return fit_weibullaft_model(
@@ -592,19 +604,23 @@ def fit_real_model(
             feature_names=list(feature_names),
             weighted=(model_name == "weibullaft_weighted"),
         )
-    if model_name == "trees":
+    if model_name == "weibullaft_adaptive_lasso":
+        assert lam is not None
+        return fit_weibullaft_adaptive_lasso_model(
+            x_train=x_train,
+            time_train=time_train,
+            event_train=event_train,
+            lam=float(lam),
+            feature_names=list(feature_names),
+        )
+    if model_name in {"trees", "trees_weighted"}:
         return fit_tree_survival_model(
             x_train=x_train,
             time_train=time_train,
             event_train=event_train,
             feature_names=list(feature_names),
-        )
-    if model_name == "deepsurv":
-        return fit_deepsurv_model(
-            x_train=x_train,
-            time_train=time_train,
-            event_train=event_train,
-            feature_names=list(feature_names),
+            penalty_weights=base_penalty_weights,
+            weighted=(model_name == "trees_weighted"),
         )
     raise ValueError(f"Unsupported model: {model_name}")
 
@@ -768,8 +784,9 @@ def run_benchmark(
     models = parse_name_list(args.models)
     lam_grid = sorted(set(parse_float_list(args.lam_grid)))
     l1_ratio_values = sorted(set(parse_float_list(args.l1_ratio_grid)))
-    penalized_models = {"coxph", "weibullaft", "coxph_weighted", "weibullaft_weighted"}
-    runs_per_item = sum((len(l1_ratio_values) if m in penalized_models else 1) for m in models)
+    ratio_tuned_models = {"coxph", "weibullaft", "coxph_weighted", "weibullaft_weighted"}
+    adaptive_models = {"coxph_adaptive_lasso", "weibullaft_adaptive_lasso"}
+    runs_per_item = sum((len(l1_ratio_values) if m in ratio_tuned_models else 1) for m in models)
     progress = RealProgress(len(work_items) * runs_per_item, enabled=(not args.no_progress))
     records: List[RealResult] = []
 
@@ -807,7 +824,7 @@ def run_benchmark(
                 penalty_weights = build_penalty_vector(feature_columns, feature_sources, llm_record)
 
             for model_name in models:
-                if model_name in penalized_models:
+                if model_name in ratio_tuned_models:
                     for l1_ratio in l1_ratio_values:
                         best_lambda: Optional[float] = None
                         try:
@@ -896,6 +913,89 @@ def run_benchmark(
                         records.append(record)
                         append_record_csv(record, raw_output_path)
                         progress.update()
+                elif model_name in adaptive_models:
+                    best_lambda: Optional[float] = None
+                    try:
+                        best_lambda = tune_lambda_real(
+                            model_name=model_name,
+                            x_train=x_train,
+                            time_train=t_train,
+                            event_train=e_train,
+                            l1_ratio=1.0,
+                            feature_names=feature_names,
+                            penalty_weights=None,
+                            lam_grid=lam_grid,
+                            cv_folds=args.cv_folds,
+                            ibs_num_times=args.ibs_num_times,
+                            rng=np.random.default_rng(rng.integers(0, 2**32 - 1)),
+                        )
+                        fitted = fit_real_model(
+                            model_name,
+                            x_train,
+                            t_train,
+                            e_train,
+                            lam=best_lambda,
+                            l1_ratio=1.0,
+                            feature_names=feature_names,
+                            penalty_weights=None,
+                        )
+                        cindex, ibs = evaluate_model(
+                            fitted,
+                            x_train,
+                            t_train,
+                            e_train,
+                            x_test,
+                            t_test,
+                            e_test,
+                            time_grid,
+                        )
+                        record = make_result(
+                            dataset=dataset_name,
+                            scenario=scenario.name,
+                            split=split_tag,
+                            seed=split_seed,
+                            model_name=model_name,
+                            l1_ratio=1.0,
+                            best_lambda=best_lambda,
+                            cindex_ipcw=cindex,
+                            ibs=ibs,
+                            n_train=train_df.shape[0],
+                            n_test=test_df.shape[0],
+                            n_features=len(feature_names),
+                            n_events_train=int(e_train.sum()),
+                            n_events_test=int(e_test.sum()),
+                            status="ok",
+                        )
+                    except Exception as exc:
+                        record = make_result(
+                            dataset=dataset_name,
+                            scenario=scenario.name,
+                            split=split_tag,
+                            seed=split_seed,
+                            model_name=model_name,
+                            l1_ratio=1.0,
+                            best_lambda=None,
+                            cindex_ipcw=float("nan"),
+                            ibs=float("nan"),
+                            n_train=train_df.shape[0],
+                            n_test=test_df.shape[0],
+                            n_features=len(feature_names),
+                            n_events_train=int(e_train.sum()),
+                            n_events_test=int(e_test.sum()),
+                            status="error",
+                            error=f"{type(exc).__name__}: {str(exc)}",
+                        )
+                    used_lambda = float(best_lambda) if best_lambda is not None else float(lam_grid[-1])
+                    print_run_status(
+                        scenario=scenario,
+                        model_name=model_name,
+                        l1_ratio=1.0,
+                        used_lambda=used_lambda,
+                        converged=(record.status == "ok"),
+                    )
+                    records.append(record)
+                    append_record_csv(record, raw_output_path)
+                    progress.update()
                 else:
                     try:
                         fitted = fit_real_model(
@@ -955,9 +1055,13 @@ def run_benchmark(
 
 
 def build_argparser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Real-data survival benchmark for ADNI/OASIS/ROSMAP/NACC.")
+    p = argparse.ArgumentParser(description="Real-data survival benchmark for ADNI/METABRIC/NKI70.")
     p.add_argument("--datasets", type=str, default="adni")
-    p.add_argument("--models", type=str, default="coxph,weibullaft,coxph_weighted,weibullaft_weighted,trees,deepsurv")
+    p.add_argument(
+        "--models",
+        type=str,
+        default="coxph,coxph_adaptive_lasso,weibullaft,weibullaft_adaptive_lasso,coxph_weighted,weibullaft_weighted,trees,trees_weighted",
+    )
     p.add_argument("--n-grid", type=str, default="100,200,300,500")
     p.add_argument("--lam-grid", type=str, default="0.001,0.01,0.1,0.5,1,5")
     p.add_argument("--l1-ratio-grid", type=str, default="0.0,0.5,1.0")
@@ -981,12 +1085,42 @@ def build_argparser() -> argparse.ArgumentParser:
     return p
 
 
+def resolve_real_output_paths(args: argparse.Namespace) -> tuple[Path, Path, Path, Path]:
+    default_raw = "results/real_raw.csv"
+    default_summary = "results/real_summary.csv"
+    default_png = "results/real_summary.png"
+    default_meta = "results/real_metadata.json"
+
+    use_timestamp_dir = (
+        (not args.summary_only)
+        and (not args.plot_only)
+        and args.output_raw_csv == default_raw
+        and args.output_summary_csv == default_summary
+        and args.output_summary_png == default_png
+        and args.output_metadata == default_meta
+    )
+
+    if use_timestamp_dir:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = Path("results") / f"real_run_{stamp}"
+        return (
+            (run_dir / "real_raw.csv").expanduser().resolve(),
+            (run_dir / "real_summary.csv").expanduser().resolve(),
+            (run_dir / "real_summary.png").expanduser().resolve(),
+            (run_dir / "real_metadata.json").expanduser().resolve(),
+        )
+
+    return (
+        Path(args.output_raw_csv).expanduser().resolve(),
+        Path(args.output_summary_csv).expanduser().resolve(),
+        Path(args.output_summary_png).expanduser().resolve(),
+        Path(args.output_metadata).expanduser().resolve(),
+    )
+
+
 def main() -> None:
     args = build_argparser().parse_args()
-    raw_path = Path(args.output_raw_csv).expanduser().resolve()
-    summary_path = Path(args.output_summary_csv).expanduser().resolve()
-    png_path = Path(args.output_summary_png).expanduser().resolve()
-    metadata_path = Path(args.output_metadata).expanduser().resolve()
+    raw_path, summary_path, png_path, metadata_path = resolve_real_output_paths(args)
     llm_results_path = Path(args.llm_results_path).expanduser().resolve()
 
     print("Output paths:")
@@ -995,6 +1129,7 @@ def main() -> None:
     print(f"  summary_png: {png_path}")
     print(f"  metadata: {metadata_path}")
     print(f"  llm_results: {llm_results_path}")
+    print(f"  run_dir: {raw_path.parent}")
 
     if args.summary_only:
         if not raw_path.exists():

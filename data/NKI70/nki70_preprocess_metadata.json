@@ -1,0 +1,9 @@
+{
+  "raw_path": "/Users/taehyo/Local_Document/github_repos/KASurv/data/NKI70/nki70.RData",
+  "output_path": "/Users/taehyo/Local_Document/github_repos/KASurv/data/NKI70/nki70_baseline.csv",
+  "final_shape": [
+    144,
+    77
+  ],
+  "missing_cells": 0
+}

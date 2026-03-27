@@ -3,10 +3,9 @@
 
 This benchmark evaluates:
 1) Multiple dimensional regimes via grids over training n and p.
-2) Multiple prior encodings, including score-based and rank-based priors.
+2) Score-based prior perturbations over multiple reliability levels.
 3) Multiple penalty types via l1-ratio grids (ridge / elastic-net / lasso).
-4) Multiple model families: Cox PH and Weibull AFT, each with
-   baseline, weighted, and conflict-adaptive variants where applicable.
+4) Multiple model families: Cox PH, Weibull AFT, and survival forests.
 
 Survival times are generated from a Cox proportional hazards model with a
 constant baseline hazard.
@@ -26,7 +25,7 @@ Common local runs:
 
 Shard/HPC workflow:
 1) Submit a Slurm array for the full default experiment:
-   ./submit_simulation_array.sh 200 --inactive-beta-modes sparse,noisy --n-grid 100,200,300,500 --total-samples 1000 --p-grid 70,100,200,300,500,1000 --s-grid 11 --models cox_lasso,weibull_aft,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv --rho-list 1.0,0.9,0.7,0.5 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --seed 42 --alpha 3.0 --baseline-hazard 0.001 --censoring-hazard 0.002 --noise-kind uniform --ibs-num-times 15
+   ./submit_simulation_array.sh 200 --inactive-beta-modes sparse,noisy --n-grid 100,200,300,500 --total-samples 1000 --p-grid 70,100,200,300,500,1000 --s-grid 11 --models cox_lasso,cox_adaptive_lasso,weibull_aft,weibull_aft_adaptive_lasso,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv,survival_forest,survival_forest_weighted --rho-list 1.0,0.9,0.7,0.5 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --seed 42 --alpha 3.0 --baseline-hazard 0.001 --censoring-hazard 0.002 --noise-kind uniform --ibs-num-times 15
 
 2) Merge shard CSVs and rebuild final outputs after jobs complete:
    sbatch slurm/finalize_simulation_results.sbatch /scratch/$USER/KASurv/results/simulation_run_YYYYMMDD_HHMMSS
@@ -49,6 +48,7 @@ import os
 import re
 import sys
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -64,9 +64,10 @@ from augment import (
     generate_prior_values,
     prior_to_penalty_weights,
 )
-from coxph import fit_coxph_model
+from coxph import fit_coxph_adaptive_lasso_model, fit_coxph_model
+from forest import fit_tree_survival_model
 from sim_types import Dataset, ExperimentRecord, ModelSpec, PriorSpec, RAW_FIELDNAMES, Scenario
-from weibullaft import fit_weibullaft_model
+from weibullaft import fit_weibullaft_adaptive_lasso_model, fit_weibullaft_model
 
 
 class ProgressTracker:
@@ -370,11 +371,15 @@ def evaluation_time_grid(
 def build_model_specs(names: Sequence[str]) -> List[ModelSpec]:
     registry = {
         "cox_lasso": ModelSpec(name="cox_lasso", family="cox", weighted=False),
+        "cox_adaptive_lasso": ModelSpec(name="cox_adaptive_lasso", family="cox", weighted=False),
         "cox_weighted": ModelSpec(name="cox_weighted", family="cox", weighted=True),
         "cox_kasurv": ModelSpec(name="cox_kasurv", family="cox", weighted=True, conflict_adaptive=True),
         "weibull_aft": ModelSpec(name="weibull_aft", family="aft", weighted=False),
+        "weibull_aft_adaptive_lasso": ModelSpec(name="weibull_aft_adaptive_lasso", family="aft", weighted=False),
         "weibull_aft_weighted": ModelSpec(name="weibull_aft_weighted", family="aft", weighted=True),
         "weibull_aft_kasurv": ModelSpec(name="weibull_aft_kasurv", family="aft", weighted=True, conflict_adaptive=True),
+        "survival_forest": ModelSpec(name="survival_forest", family="forest", weighted=False),
+        "survival_forest_weighted": ModelSpec(name="survival_forest_weighted", family="forest", weighted=True),
     }
     specs: List[ModelSpec] = []
     for name in names:
@@ -394,6 +399,22 @@ def fit_model(
     feature_names: Sequence[str],
     args: argparse.Namespace,
 ):
+    if spec.name == "cox_adaptive_lasso":
+        return fit_coxph_adaptive_lasso_model(
+            x_train=x_train,
+            time_train=time_train,
+            event_train=event_train,
+            lam=lam,
+            feature_names=list(feature_names),
+        )
+    if spec.name == "weibull_aft_adaptive_lasso":
+        return fit_weibullaft_adaptive_lasso_model(
+            x_train=x_train,
+            time_train=time_train,
+            event_train=event_train,
+            lam=lam,
+            feature_names=list(feature_names),
+        )
     if spec.family == "cox":
         return fit_coxph_model(
             x_train=x_train,
@@ -415,6 +436,16 @@ def fit_model(
             penalty_weights=penalty_weights,
             feature_names=list(feature_names),
             weighted=spec.weighted,
+        )
+    if spec.family == "forest":
+        return fit_tree_survival_model(
+            x_train=x_train,
+            time_train=time_train,
+            event_train=event_train,
+            feature_names=list(feature_names),
+            penalty_weights=penalty_weights,
+            weighted=spec.weighted,
+            random_state=int(args.seed),
         )
     raise ValueError(f"Unsupported family: {spec.family}")
 
@@ -622,6 +653,8 @@ def exception_brief(exc: Exception) -> str:
 
 
 def candidate_lam_grid(spec: ModelSpec, lam_grid: Sequence[float]) -> List[float]:
+    if spec.family == "forest":
+        return [1.0]
     return sorted(set(float(lam) for lam in lam_grid))
 
 
@@ -686,7 +719,8 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
     rng_master = np.random.default_rng(args.seed)
 
     weighted_models = [m for m in model_specs if m.weighted]
-    baseline_models = [m for m in model_specs if not m.weighted]
+    adaptive_models = [m for m in model_specs if "adaptive_lasso" in m.name]
+    baseline_models = [m for m in model_specs if (not m.weighted and "adaptive_lasso" not in m.name)]
     baseline_prior = PriorSpec(name="none", uses_uncertainty=False, kind="float_score")
 
     repeat_seeds = [int(x) for x in rng_master.integers(0, 2**32 - 1, size=args.n_repeats)]
@@ -697,8 +731,9 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
         shard_count=int(args.shard_count),
     )
 
-    total_runs = len(work_items) * len(l1_ratio_values) * (
-        len(baseline_models) + len(weighted_models) * (2 * len(rho_values) + 1)
+    total_runs = len(work_items) * (
+        len(l1_ratio_values) * (len(baseline_models) + len(weighted_models) * (2 * len(rho_values) + 1))
+        + len(adaptive_models)
     )
     progress = ProgressTracker(total_runs, enabled=(not args.no_progress))
 
@@ -797,6 +832,68 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
                             converged=False,
                         )
                     progress.update()
+
+            for spec in adaptive_models:
+                penalty_weights = np.ones(scenario.n_features, dtype=float)
+                best_lambda = tune_lambda(
+                    spec,
+                    x_train,
+                    t_train,
+                    e_train,
+                    1.0,
+                    penalty_weights,
+                    feature_names,
+                    lam_grid,
+                    args.cv_folds,
+                    np.random.default_rng(rng_rep.integers(0, 2**32 - 1)),
+                    args,
+                )
+                try:
+                    fitted, used_lambda = fit_model_with_fallback(
+                        spec,
+                        x_train,
+                        t_train,
+                        e_train,
+                        best_lambda,
+                        1.0,
+                        penalty_weights,
+                        feature_names,
+                        args,
+                    )
+                    cindex, ibs = evaluate_model(fitted, x_train, t_train, e_train, x_test, t_test, e_test, time_grid)
+                    record = make_experiment_record(
+                        args=args,
+                        rep_idx=rep_idx,
+                        scenario=scenario,
+                        prior_name=baseline_prior.name,
+                        rho="na",
+                        model_name=spec.name,
+                        l1_ratio=1.0,
+                        best_lambda=used_lambda,
+                        cindex_ipcw=cindex,
+                        ibs=ibs,
+                        n_train=n_train,
+                        censoring_rate=censoring_rate,
+                    )
+                    records.append(record)
+                    if raw_output_path is not None:
+                        append_record_csv(record, raw_output_path)
+                    print_run_status(
+                        scenario=scenario,
+                        model_name=spec.name,
+                        l1_ratio=1.0,
+                        used_lambda=used_lambda,
+                        converged=True,
+                    )
+                except Exception:
+                    print_run_status(
+                        scenario=scenario,
+                        model_name=spec.name,
+                        l1_ratio=1.0,
+                        used_lambda=best_lambda,
+                        converged=False,
+                    )
+                progress.update()
 
             for l1_ratio in l1_ratio_values:
                 for spec in weighted_models:
@@ -980,6 +1077,8 @@ def method_label(row: pd.Series, include_penalty: bool = True) -> str:
     prior_name = str(row["prior_name"])
     rho = str(row["rho"])
     model_name = str(row["model_name"])
+    if "adaptive_lasso" in model_name:
+        return "adaptive lasso"
     penalty = penalty_label(float(row["l1_ratio"]))
     penalty_suffix = f" | {penalty}" if include_penalty else ""
     if prior_name == "none":
@@ -987,10 +1086,6 @@ def method_label(row: pd.Series, include_penalty: bool = True) -> str:
     prefix = "kasurv, " if "kasurv" in model_name else ""
     if prior_name == "float_with_uncertainty":
         return f"{prefix}score, rho={rho}{penalty_suffix}"
-    if prior_name == "rank_with_uncertainty":
-        return f"{prefix}rank, rho={rho}{penalty_suffix}"
-    if prior_name == "rank_without_uncertainty":
-        return f"{prefix}rank, deterministic{penalty_suffix}"
     return f"{prefix}{prior_name}, rho={rho}{penalty_suffix}"
 
 
@@ -999,6 +1094,8 @@ def family_label(model_name: str) -> str:
         return "Cox"
     if model_name.startswith("weibull_aft"):
         return "Weibull AFT"
+    if model_name.startswith("survival_forest"):
+        return "Survival Forest"
     return model_name
 
 
@@ -1007,11 +1104,13 @@ def family_order_key(model_name: str) -> int:
         return 0
     if model_name.startswith("weibull_aft"):
         return 1
+    if model_name.startswith("survival_forest"):
+        return 2
     return 99
 
 
 def family_display_order(family: str) -> int:
-    order = {"Cox": 0, "Weibull AFT": 1}
+    order = {"Cox": 0, "Weibull AFT": 1, "Survival Forest": 2}
     return order.get(family, 99)
 
 
@@ -1023,23 +1122,21 @@ def build_plot_dataframe(summary: pd.DataFrame, include_penalty: bool = True) ->
         lambda x: 0 if abs(float(x) - 0.0) < 1e-8 else (2 if abs(float(x) - 1.0) < 1e-8 else 1)
     )
     plot_df["method_order"] = plot_df["model_name"].map(
-        lambda name: 0
-        if name.endswith("lasso") or name == "weibull_aft"
-        else (2 if "kasurv" in name else 1)
+        lambda name: 1
+        if "adaptive_lasso" in name
+        else (0 if name.endswith("lasso") or name == "weibull_aft" else (2 if "kasurv" in name else 1))
     )
     plot_df["rho_order"] = plot_df["rho"].map(lambda x: 99.0 if str(x) == "na" else -float(x))
     return plot_df
 
 
 def method_style(method: str) -> Tuple[str, str]:
+    if method == "adaptive lasso":
+        return "#31a354", "--"
     if method.startswith("kasurv, score"):
         base = ["#74c476", "#41ab5d", "#238b45"][penalty_index_from_method(method)]
-    elif method.startswith("kasurv, rank"):
-        base = ["#cbc9e2", "#9e9ac8", "#756bb1"][penalty_index_from_method(method)]
     elif method.startswith("score"):
         base = ["#bdd7e7", "#6baed6", "#2171b5"][penalty_index_from_method(method)]
-    elif method.startswith("rank"):
-        base = ["#fcae91", "#fb6a4a", "#cb181d"][penalty_index_from_method(method)]
     else:
         base = ["#969696", "#525252", "#111111"][penalty_index_from_method(method)]
     linestyle = "--" if method == "baseline" or (("lasso" in method and "|" not in method) or method.endswith("| lasso") or method == "lasso") else "-"
@@ -1320,7 +1417,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument(
         "--models",
         type=str,
-        default="cox_lasso,weibull_aft,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv",
+        default="cox_lasso,cox_adaptive_lasso,weibull_aft,weibull_aft_adaptive_lasso,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv,survival_forest,survival_forest_weighted",
     )
     p.add_argument("--rho-list", type=str, default="1.0,0.9,0.7,0.5")
     p.add_argument(
@@ -1355,13 +1452,47 @@ def build_argparser() -> argparse.ArgumentParser:
     return p
 
 
+def resolve_simulation_output_paths(args: argparse.Namespace) -> tuple[Path, Path, Path, Path, Path]:
+    default_raw = "results/simulation_raw.csv"
+    default_summary = "results/simulation_summary.csv"
+    default_png = "results/simulation_summary.png"
+    default_overview = "results/simulation_data_overview.png"
+    default_meta = "results/simulation_metadata.json"
+
+    use_timestamp_dir = (
+        (not args.summary_only)
+        and (not args.plot_only)
+        and (not args.data_overview_only)
+        and args.output_raw_csv == default_raw
+        and args.output_summary_csv == default_summary
+        and args.output_summary_png == default_png
+        and args.output_data_overview_png == default_overview
+        and args.output_metadata == default_meta
+    )
+
+    if use_timestamp_dir:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = Path("results") / f"simulation_run_{stamp}"
+        return (
+            (run_dir / "simulation_raw.csv").expanduser().resolve(),
+            (run_dir / "simulation_summary.csv").expanduser().resolve(),
+            (run_dir / "simulation_summary.png").expanduser().resolve(),
+            (run_dir / "simulation_data_overview.png").expanduser().resolve(),
+            (run_dir / "simulation_metadata.json").expanduser().resolve(),
+        )
+
+    return (
+        Path(args.output_raw_csv).expanduser().resolve(),
+        Path(args.output_summary_csv).expanduser().resolve(),
+        Path(args.output_summary_png).expanduser().resolve(),
+        Path(args.output_data_overview_png).expanduser().resolve(),
+        Path(args.output_metadata).expanduser().resolve(),
+    )
+
+
 def main() -> None:
     args = build_argparser().parse_args()
-    raw_path = Path(args.output_raw_csv).expanduser().resolve()
-    summary_path = Path(args.output_summary_csv).expanduser().resolve()
-    png_path = Path(args.output_summary_png).expanduser().resolve()
-    overview_png_path = Path(args.output_data_overview_png).expanduser().resolve()
-    metadata_path = Path(args.output_metadata).expanduser().resolve()
+    raw_path, summary_path, png_path, overview_png_path, metadata_path = resolve_simulation_output_paths(args)
 
     print("Output paths:")
     print(f"  raw: {raw_path}")
@@ -1369,6 +1500,7 @@ def main() -> None:
     print(f"  summary_png: {png_path}")
     print(f"  data_overview_png: {overview_png_path}")
     print(f"  metadata: {metadata_path}")
+    print(f"  run_dir: {raw_path.parent}")
 
     if args.summary_only:
         if not raw_path.exists():

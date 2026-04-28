@@ -4,8 +4,8 @@
 This benchmark evaluates:
 1) Multiple training-size regimes via an n-grid on real cohorts.
 2) Multiple penalty types via l1-ratio grids (ridge / elastic-net / lasso).
-3) Multiple model families: Cox PH, Weibull AFT, and tree-based survival
-   models, together with adaptive-lasso and weighted variants where available.
+3) Two model families: Cox PH and survival forests, together with
+   adaptive-lasso and weighted variants where available.
 4) The same IPCW C-index / IBS metric stack used in simulation.
 
 Currently implemented:
@@ -15,7 +15,7 @@ Currently implemented:
 
 Common local runs:
 1) Full local experiment:
-   python src/real.py --datasets adni --models coxph,coxph_adaptive_lasso,weibullaft,weibullaft_adaptive_lasso,coxph_weighted,weibullaft_weighted,trees,trees_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
+   python src/real.py --datasets adni --models cox_lasso,cox_adaptive_lasso,cox_weighted,survival_forest,survival_forest_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
 
 2) Rebuild summary CSV from an existing raw CSV:
    python src/real.py --summary-only
@@ -25,7 +25,7 @@ Common local runs:
 
 Shard/HPC workflow:
 1) Submit a Slurm array for the full ADNI experiment:
-   ./submit_real_array.sh 48 --datasets adni --models coxph,coxph_adaptive_lasso,weibullaft,weibullaft_adaptive_lasso,coxph_weighted,weibullaft_weighted,trees,trees_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
+   ./submit_real_array.sh 48 --datasets adni --models cox_lasso,cox_adaptive_lasso,cox_weighted,survival_forest,survival_forest_weighted --n-grid 100,200,300,500 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --llm-results-path results/llm_results.json --adni-path data/ADNI/adni_baseline_imputed.csv
 
 2) Merge shard CSVs and rebuild final outputs after jobs complete:
    sbatch slurm/finalize_real_results.sbatch /scratch/$USER/KASurv/results/real_run_YYYYMMDD_HHMMSS
@@ -59,7 +59,6 @@ import pandas as pd
 from coxph import fit_coxph_adaptive_lasso_model, fit_coxph_model
 from forest import fit_tree_survival_model
 from simulation import evaluate_model, evaluation_time_grid, kfold_indices, standardize_train_test
-from weibullaft import fit_weibullaft_adaptive_lasso_model, fit_weibullaft_model
 
 
 DEFAULT_DATASET_PATHS: Dict[str, str] = {
@@ -224,21 +223,19 @@ def penalty_label(l1_ratio: str) -> str:
 
 
 def family_label(model_name: str) -> str:
-    if model_name.startswith("coxph"):
+    if model_name.startswith("cox"):
         return "Cox"
-    if model_name.startswith("weibullaft"):
-        return "Weibull AFT"
-    if model_name.startswith("trees"):
-        return "Trees"
+    if model_name.startswith("survival_forest"):
+        return "Survival Forest"
     return model_name
 
 
 def method_label(model_name: str) -> str:
     if "adaptive_lasso" in model_name:
         return "adaptive_lasso"
-    if model_name.endswith("_weighted"):
+    if model_name in {"cox_weighted", "survival_forest_weighted"}:
         return "weighted"
-    if model_name in {"coxph", "weibullaft", "trees"}:
+    if model_name in {"cox_lasso", "survival_forest"}:
         return "baseline"
     return model_name
 
@@ -266,7 +263,7 @@ def save_summary_png_single(summary: pd.DataFrame, output_path: Path, title_suff
     plot_df = summary.copy()
     plot_df["family"] = plot_df["model_name"].map(family_label)
     plot_df["method"] = plot_df["model_name"].map(method_label)
-    families = sorted(plot_df["family"].unique().tolist(), key=lambda x: {"Cox": 0, "Weibull AFT": 1}.get(x, 99))
+    families = sorted(plot_df["family"].unique().tolist(), key=lambda x: {"Cox": 0, "Survival Forest": 1}.get(x, 99))
     panel_specs = [
         ("cindex_ipcw_mean", "IPCW C-index vs training n", "IPCW C-index"),
         ("ibs_mean", "IBS vs training n", "IBS"),
@@ -571,7 +568,7 @@ def fit_real_model(
     if penalty_weights is not None:
         base_penalty_weights = np.asarray(penalty_weights, dtype=float)
 
-    if model_name in {"coxph", "coxph_weighted"}:
+    if model_name in {"cox_lasso", "cox_weighted"}:
         assert lam is not None and l1_ratio is not None
         return fit_coxph_model(
             x_train=x_train,
@@ -581,9 +578,9 @@ def fit_real_model(
             l1_ratio=float(l1_ratio),
             penalty_weights=base_penalty_weights,
             feature_names=list(feature_names),
-            weighted=(model_name == "coxph_weighted"),
+            weighted=(model_name == "cox_weighted"),
         )
-    if model_name == "coxph_adaptive_lasso":
+    if model_name == "cox_adaptive_lasso":
         assert lam is not None
         return fit_coxph_adaptive_lasso_model(
             x_train=x_train,
@@ -592,35 +589,14 @@ def fit_real_model(
             lam=float(lam),
             feature_names=list(feature_names),
         )
-    if model_name in {"weibullaft", "weibullaft_weighted"}:
-        assert lam is not None and l1_ratio is not None
-        return fit_weibullaft_model(
-            x_train=x_train,
-            time_train=time_train,
-            event_train=event_train,
-            lam=float(lam),
-            l1_ratio=float(l1_ratio),
-            penalty_weights=base_penalty_weights,
-            feature_names=list(feature_names),
-            weighted=(model_name == "weibullaft_weighted"),
-        )
-    if model_name == "weibullaft_adaptive_lasso":
-        assert lam is not None
-        return fit_weibullaft_adaptive_lasso_model(
-            x_train=x_train,
-            time_train=time_train,
-            event_train=event_train,
-            lam=float(lam),
-            feature_names=list(feature_names),
-        )
-    if model_name in {"trees", "trees_weighted"}:
+    if model_name in {"survival_forest", "survival_forest_weighted"}:
         return fit_tree_survival_model(
             x_train=x_train,
             time_train=time_train,
             event_train=event_train,
             feature_names=list(feature_names),
             penalty_weights=base_penalty_weights,
-            weighted=(model_name == "trees_weighted"),
+            weighted=(model_name == "survival_forest_weighted"),
         )
     raise ValueError(f"Unsupported model: {model_name}")
 
@@ -784,8 +760,8 @@ def run_benchmark(
     models = parse_name_list(args.models)
     lam_grid = sorted(set(parse_float_list(args.lam_grid)))
     l1_ratio_values = sorted(set(parse_float_list(args.l1_ratio_grid)))
-    ratio_tuned_models = {"coxph", "weibullaft", "coxph_weighted", "weibullaft_weighted"}
-    adaptive_models = {"coxph_adaptive_lasso", "weibullaft_adaptive_lasso"}
+    ratio_tuned_models = {"cox_lasso", "cox_weighted"}
+    adaptive_models = {"cox_adaptive_lasso"}
     runs_per_item = sum((len(l1_ratio_values) if m in ratio_tuned_models else 1) for m in models)
     progress = RealProgress(len(work_items) * runs_per_item, enabled=(not args.no_progress))
     records: List[RealResult] = []
@@ -828,8 +804,9 @@ def run_benchmark(
                     for l1_ratio in l1_ratio_values:
                         best_lambda: Optional[float] = None
                         try:
-                            model_penalty_weights = penalty_weights if model_name.endswith("_weighted") else None
-                            if model_name.endswith("_weighted") and llm_record is None:
+                            uses_llm_weights = model_name in {"cox_weighted", "survival_forest_weighted"}
+                            model_penalty_weights = penalty_weights if uses_llm_weights else None
+                            if uses_llm_weights and llm_record is None:
                                 raise ValueError(
                                     f"No LLM penalty record found for dataset '{dataset_name}' in {args.llm_results_path}."
                                 )
@@ -998,6 +975,12 @@ def run_benchmark(
                     progress.update()
                 else:
                     try:
+                        uses_llm_weights = model_name in {"cox_weighted", "survival_forest_weighted"}
+                        model_penalty_weights = penalty_weights if uses_llm_weights else None
+                        if uses_llm_weights and llm_record is None:
+                            raise ValueError(
+                                f"No LLM penalty record found for dataset '{dataset_name}' in {args.llm_results_path}."
+                            )
                         fitted = fit_real_model(
                             model_name,
                             x_train,
@@ -1006,7 +989,7 @@ def run_benchmark(
                             lam=None,
                             l1_ratio=None,
                             feature_names=feature_names,
-                            penalty_weights=None,
+                            penalty_weights=model_penalty_weights,
                         )
                         cindex, ibs = evaluate_model(fitted, x_train, t_train, e_train, x_test, t_test, e_test, time_grid)
                         record = make_result(
@@ -1060,7 +1043,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument(
         "--models",
         type=str,
-        default="coxph,coxph_adaptive_lasso,weibullaft,weibullaft_adaptive_lasso,coxph_weighted,weibullaft_weighted,trees,trees_weighted",
+        default="cox_lasso,cox_adaptive_lasso,cox_weighted,survival_forest,survival_forest_weighted",
     )
     p.add_argument("--n-grid", type=str, default="100,200,300,500")
     p.add_argument("--lam-grid", type=str, default="0.001,0.01,0.1,0.5,1,5")

@@ -5,7 +5,7 @@ This benchmark evaluates:
 1) Multiple dimensional regimes via grids over training n and p.
 2) Score-based prior perturbations over multiple reliability levels.
 3) Multiple penalty types via l1-ratio grids (ridge / elastic-net / lasso).
-4) Multiple model families: Cox PH, Weibull AFT, and survival forests.
+4) Two model families: Cox PH and survival forests.
 
 Survival times are generated from a Cox proportional hazards model with a
 constant baseline hazard.
@@ -25,9 +25,9 @@ Common local runs:
 
 Shard/HPC workflow:
 1) Submit a Slurm array for the full default experiment:
-   ./submit_simulation_array.sh 200 --inactive-beta-modes sparse,noisy --n-grid 100,200,300,500 --total-samples 1000 --p-grid 70,100,200,300,500,1000 --s-grid 11 --models cox_lasso,cox_adaptive_lasso,weibull_aft,weibull_aft_adaptive_lasso,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv,survival_forest,survival_forest_weighted --rho-list 1.0,0.9,0.7,0.5 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --seed 42 --alpha 3.0 --baseline-hazard 0.001 --censoring-hazard 0.002 --noise-kind uniform --ibs-num-times 15
+   ./submit_simulation_array.sh 200 --inactive-beta-modes sparse,noisy --n-grid 100,200,300,500 --total-samples 1000 --p-grid 70,100,200,300,500,1000 --s-grid 11 --models cox_lasso,cox_adaptive_lasso,cox_weighted,survival_forest,survival_forest_weighted --rho-list 1.0,0.9,0.7,0.5 --l1-ratio-grid 0.0,0.5,1.0 --lam-grid 0.001,0.01,0.1,0.5,1,5,10 --cv-folds 5 --n-repeats 10 --seed 42 --alpha 3.0 --baseline-hazard 0.001 --censoring-hazard 0.002 --noise-kind uniform --ibs-num-times 15
 
-2) Merge shard CSVs and rebuild final outputs after jobs complete:
+   2) Merge shard CSVs and rebuild final outputs after jobs complete:
    sbatch slurm/finalize_simulation_results.sbatch /scratch/$USER/KASurv/results/simulation_run_YYYYMMDD_HHMMSS
 
 How sharding works:
@@ -57,17 +57,12 @@ os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from lifelines import KaplanMeierFitter
 from augment import (
-    adapt_weights_with_conflict,
     build_prior_specs,
     generate_prior_values,
     prior_to_penalty_weights,
 )
-from coxph import fit_coxph_adaptive_lasso_model, fit_coxph_model
-from forest import fit_tree_survival_model
 from sim_types import Dataset, ExperimentRecord, ModelSpec, PriorSpec, RAW_FIELDNAMES, Scenario
-from weibullaft import fit_weibullaft_adaptive_lasso_model, fit_weibullaft_model
 
 
 class ProgressTracker:
@@ -181,7 +176,7 @@ def sample_uniform_censoring(
     return rng.uniform(0.0, upper, size=event_time.shape[0])
 
 
-def generate_aft_past_design(
+def generate_mixed_feature_design(
     rng: np.random.Generator,
     scenario: Scenario,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -263,7 +258,7 @@ def generate_survival_components(
     baseline_hazard: float,
     censoring_hazard: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    x, linear_predictor, beta_true, support, ground_truth_score = generate_aft_past_design(rng, scenario)
+    x, linear_predictor, beta_true, support, ground_truth_score = generate_mixed_feature_design(rng, scenario)
     uniforms = rng.uniform(0.0, 1.0, size=scenario.total_samples)
     event_time = -np.log(np.maximum(uniforms, 1e-12)) / (baseline_hazard * np.exp(linear_predictor))
     censor_time = rng.exponential(scale=1.0 / censoring_hazard, size=scenario.total_samples)
@@ -373,11 +368,6 @@ def build_model_specs(names: Sequence[str]) -> List[ModelSpec]:
         "cox_lasso": ModelSpec(name="cox_lasso", family="cox", weighted=False),
         "cox_adaptive_lasso": ModelSpec(name="cox_adaptive_lasso", family="cox", weighted=False),
         "cox_weighted": ModelSpec(name="cox_weighted", family="cox", weighted=True),
-        "cox_kasurv": ModelSpec(name="cox_kasurv", family="cox", weighted=True, conflict_adaptive=True),
-        "weibull_aft": ModelSpec(name="weibull_aft", family="aft", weighted=False),
-        "weibull_aft_adaptive_lasso": ModelSpec(name="weibull_aft_adaptive_lasso", family="aft", weighted=False),
-        "weibull_aft_weighted": ModelSpec(name="weibull_aft_weighted", family="aft", weighted=True),
-        "weibull_aft_kasurv": ModelSpec(name="weibull_aft_kasurv", family="aft", weighted=True, conflict_adaptive=True),
         "survival_forest": ModelSpec(name="survival_forest", family="forest", weighted=False),
         "survival_forest_weighted": ModelSpec(name="survival_forest_weighted", family="forest", weighted=True),
     }
@@ -399,6 +389,9 @@ def fit_model(
     feature_names: Sequence[str],
     args: argparse.Namespace,
 ):
+    from coxph import fit_coxph_adaptive_lasso_model, fit_coxph_model
+    from forest import fit_tree_survival_model
+
     if spec.name == "cox_adaptive_lasso":
         return fit_coxph_adaptive_lasso_model(
             x_train=x_train,
@@ -407,27 +400,8 @@ def fit_model(
             lam=lam,
             feature_names=list(feature_names),
         )
-    if spec.name == "weibull_aft_adaptive_lasso":
-        return fit_weibullaft_adaptive_lasso_model(
-            x_train=x_train,
-            time_train=time_train,
-            event_train=event_train,
-            lam=lam,
-            feature_names=list(feature_names),
-        )
     if spec.family == "cox":
         return fit_coxph_model(
-            x_train=x_train,
-            time_train=time_train,
-            event_train=event_train,
-            lam=lam,
-            l1_ratio=l1_ratio,
-            penalty_weights=penalty_weights,
-            feature_names=list(feature_names),
-            weighted=spec.weighted,
-        )
-    if spec.family == "aft":
-        return fit_weibullaft_model(
             x_train=x_train,
             time_train=time_train,
             event_train=event_train,
@@ -590,7 +564,7 @@ def build_scenarios(args: argparse.Namespace) -> List[Scenario]:
             for inactive_beta_mode in inactive_beta_modes:
                 name = (
                     f"ntrain{n_train}_N{args.total_samples}_p{p}_s{expected_active}"
-                    f"_past_aft_inactive_{inactive_beta_mode}"
+                    f"_mixed_block_inactive_{inactive_beta_mode}"
                 )
                 scenarios.append(
                     Scenario(
@@ -599,7 +573,6 @@ def build_scenarios(args: argparse.Namespace) -> List[Scenario]:
                         train_size=int(n_train),
                         n_features=p,
                         n_active=expected_active,
-                        covariate_kind="past_aft",
                         inactive_beta_mode=inactive_beta_mode,
                     )
                 )
@@ -628,7 +601,6 @@ def make_experiment_record(
         total_samples=scenario.total_samples,
         n_features=scenario.n_features,
         n_active=scenario.n_active,
-        covariate_kind=scenario.covariate_kind,
         inactive_beta_mode=scenario.inactive_beta_mode,
         prior_name=prior_name,
         rho=rho,
@@ -767,8 +739,6 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
             feature_names = make_feature_names(scenario.n_features)
             time_grid = evaluation_time_grid(t_train, e_train, t_test, args.ibs_num_times)
             censoring_rate = float(1.0 - np.mean(dataset.event.astype(float)))
-            baseline_importance_by_family: Dict[Tuple[str, float], np.ndarray] = {}
-
             for l1_ratio in l1_ratio_values:
                 for spec in baseline_models:
                     penalty_weights = np.ones(scenario.n_features, dtype=float)
@@ -797,7 +767,6 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
                             feature_names,
                             args,
                         )
-                        baseline_importance_by_family[(spec.family, float(l1_ratio))] = fitted.feature_importance()
                         cindex, ibs = evaluate_model(fitted, x_train, t_train, e_train, x_test, t_test, e_test, time_grid)
                         record = make_experiment_record(
                             args=args,
@@ -909,17 +878,6 @@ def run_experiment(args: argparse.Namespace, raw_output_path: Optional[Path] = N
                                 args.noise_kind,
                             )
                             penalty_weights = prior_to_penalty_weights(prior_values, prior_spec, args.alpha)
-                            if spec.conflict_adaptive:
-                                data_importance = baseline_importance_by_family.get((spec.family, float(l1_ratio)))
-                                if data_importance is not None:
-                                    penalty_weights = adapt_weights_with_conflict(
-                                        penalty_weights,
-                                        prior_values,
-                                        prior_spec,
-                                        data_importance,
-                                    )
-                                else:
-                                    penalty_weights = np.ones_like(penalty_weights, dtype=float)
                             best_lambda = tune_lambda(
                                 spec,
                                 x_train,
@@ -1020,7 +978,6 @@ def summarize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         "total_samples",
         "n_features",
         "n_active",
-        "covariate_kind",
         "inactive_beta_mode",
         "prior_name",
         "rho",
@@ -1064,94 +1021,134 @@ def save_summary_csv(summary: pd.DataFrame, output_path: Path) -> None:
     summary.to_csv(output_path, index=False, float_format="%.4f")
 
 
-def penalty_label(l1_ratio: float) -> str:
-    l1 = float(l1_ratio)
-    if abs(l1 - 0.0) < 1e-8:
-        return "ridge"
-    if abs(l1 - 1.0) < 1e-8:
-        return "lasso"
-    return f"elastic-net ({l1:.1f})"
-
-
-def method_label(row: pd.Series, include_penalty: bool = True) -> str:
+def method_label(row: pd.Series) -> str:
     prior_name = str(row["prior_name"])
     rho = str(row["rho"])
     model_name = str(row["model_name"])
-    if "adaptive_lasso" in model_name:
-        return "adaptive lasso"
-    penalty = penalty_label(float(row["l1_ratio"]))
-    penalty_suffix = f" | {penalty}" if include_penalty else ""
+    family = family_label(model_name)
+    if model_name == "cox_adaptive_lasso":
+        return "Adaptive Lasso CoxPH"
     if prior_name == "none":
-        return penalty if include_penalty else "baseline"
-    prefix = "kasurv, " if "kasurv" in model_name else ""
+        if model_name.startswith("cox"):
+            base = "Elastic-Net CoxPH"
+        elif model_name.startswith("survival_forest"):
+            base = "Survival Forest"
+        else:
+            base = family
+        return base
     if prior_name == "float_with_uncertainty":
-        return f"{prefix}score, rho={rho}{penalty_suffix}"
-    return f"{prefix}{prior_name}, rho={rho}{penalty_suffix}"
+        return f"LLM augmented {family}, $q$ = {rho}"
+    return f"{family}, {prior_name}, $q$ = {rho}"
 
 
 def family_label(model_name: str) -> str:
     if model_name.startswith("cox"):
-        return "Cox"
-    if model_name.startswith("weibull_aft"):
-        return "Weibull AFT"
+        return "CoxPH"
     if model_name.startswith("survival_forest"):
         return "Survival Forest"
     return model_name
 
 
-def family_order_key(model_name: str) -> int:
-    if model_name.startswith("cox"):
-        return 0
-    if model_name.startswith("weibull_aft"):
-        return 1
-    if model_name.startswith("survival_forest"):
-        return 2
-    return 99
-
-
 def family_display_order(family: str) -> int:
-    order = {"Cox": 0, "Weibull AFT": 1, "Survival Forest": 2}
+    order = {"CoxPH": 0, "Survival Forest": 1}
     return order.get(family, 99)
 
 
-def build_plot_dataframe(summary: pd.DataFrame, include_penalty: bool = True) -> pd.DataFrame:
+def build_plot_dataframe(summary: pd.DataFrame) -> pd.DataFrame:
     plot_df = summary.copy()
     plot_df["family"] = plot_df["model_name"].map(family_label)
-    plot_df["method"] = plot_df.apply(lambda row: method_label(row, include_penalty=include_penalty), axis=1)
-    plot_df["penalty_order"] = plot_df["l1_ratio"].map(
-        lambda x: 0 if abs(float(x) - 0.0) < 1e-8 else (2 if abs(float(x) - 1.0) < 1e-8 else 1)
-    )
+    plot_df["method"] = plot_df.apply(method_label, axis=1)
+    plot_df["family_order"] = plot_df["family"].map(family_display_order)
     plot_df["method_order"] = plot_df["model_name"].map(
-        lambda name: 1
-        if "adaptive_lasso" in name
-        else (0 if name.endswith("lasso") or name == "weibull_aft" else (2 if "kasurv" in name else 1))
+        lambda name: 0
+        if name in {"cox_lasso", "survival_forest"}
+        else (1 if "adaptive_lasso" in name else 2)
     )
     plot_df["rho_order"] = plot_df["rho"].map(lambda x: 99.0 if str(x) == "na" else -float(x))
     return plot_df
 
 
 def method_style(method: str) -> Tuple[str, str]:
-    if method == "adaptive lasso":
+    if method.startswith("Adaptive Lasso"):
         return "#31a354", "--"
-    if method.startswith("kasurv, score"):
-        base = ["#74c476", "#41ab5d", "#238b45"][penalty_index_from_method(method)]
-    elif method.startswith("score"):
-        base = ["#bdd7e7", "#6baed6", "#2171b5"][penalty_index_from_method(method)]
+    if method.startswith("LLM augmented"):
+        num_matches = re.findall(r"([0-9]+\.[0-9]+)", method)
+        rho = float(num_matches[-1]) if num_matches else 0.5
+        if "Survival Forest" in method:
+            if rho >= 0.999:
+                base = "#99000d"
+            elif rho >= 0.899:
+                base = "#cb181d"
+            elif rho >= 0.699:
+                base = "#fb6a4a"
+            else:
+                base = "#fcbba1"
+        else:
+            if rho >= 0.999:
+                base = "#08519c"
+            elif rho >= 0.899:
+                base = "#2171b5"
+            elif rho >= 0.699:
+                base = "#6baed6"
+            else:
+                base = "#bdd7e7"
+        linestyle = "-"
+        return base, linestyle
+    if method == "Elastic-Net CoxPH":
+        base = "#4d4d4d"
+    elif method == "Survival Forest":
+        base = "#8c510a"
     else:
-        base = ["#969696", "#525252", "#111111"][penalty_index_from_method(method)]
-    linestyle = "--" if method == "baseline" or (("lasso" in method and "|" not in method) or method.endswith("| lasso") or method == "lasso") else "-"
+        base = "#111111"
+    linestyle = "--" if "lasso" in method.lower() else "-"
     return base, linestyle
 
 
-def penalty_index_from_method(method: str) -> int:
-    if "ridge" in method:
-        return 0
-    if "elastic-net" in method:
-        return 1
-    return 2
+def reference_model_name(model_name: str) -> str:
+    if model_name in {"cox_lasso", "cox_weighted"}:
+        return "cox_lasso"
+    if model_name in {"survival_forest", "survival_forest_weighted"}:
+        return "survival_forest"
+    return model_name
 
 
-def save_summary_png_single(summary: pd.DataFrame, output_path: Path, title_suffix: str) -> None:
+def select_best_penalty_summary(summary: pd.DataFrame) -> pd.DataFrame:
+    if summary.empty or "l1_ratio" not in summary.columns:
+        return summary.copy()
+
+    df = summary.copy()
+    df["reference_model"] = df["model_name"].map(reference_model_name)
+    selection_keys = [
+        "reference_model",
+        "scenario",
+        "total_samples",
+        "n_features",
+        "n_active",
+        "inactive_beta_mode",
+        "n_train",
+        "n_test",
+    ]
+
+    baseline_refs = df[df["model_name"] == df["reference_model"]].copy()
+    if baseline_refs.empty:
+        return df
+
+    baseline_refs = baseline_refs.sort_values(
+        selection_keys + ["cindex_ipcw_mean", "ibs_mean", "l1_ratio"],
+        ascending=[True] * len(selection_keys) + [False, True, True],
+    )
+    best_refs = baseline_refs.groupby(selection_keys, dropna=False, as_index=False).head(1).copy()
+    best_refs = best_refs[selection_keys + ["l1_ratio"]].rename(columns={"l1_ratio": "selected_l1_ratio"})
+
+    merged = df.merge(best_refs, on=selection_keys, how="left")
+    keep_mask = merged["selected_l1_ratio"].isna() | np.isclose(
+        merged["l1_ratio"].to_numpy(dtype=float),
+        merged["selected_l1_ratio"].to_numpy(dtype=float),
+    )
+    return merged.loc[keep_mask].drop(columns=["reference_model", "selected_l1_ratio"])
+
+
+def save_summary_png_single(summary: pd.DataFrame, output_path: Path, family: str, inactive_mode: str) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if summary.empty:
         fig, ax = plt.subplots(figsize=(8, 4))
@@ -1161,128 +1158,272 @@ def save_summary_png_single(summary: pd.DataFrame, output_path: Path, title_suff
         plt.close(fig)
         return
 
-    include_penalty = summary["l1_ratio"].nunique(dropna=False) > 1
-    plot_df = build_plot_dataframe(summary, include_penalty=include_penalty)
-    families = sorted(plot_df["family"].unique().tolist(), key=family_display_order)
+    plot_df = build_plot_dataframe(summary)
+    plot_df = plot_df[plot_df["family"] == family].copy()
+    plot_df = plot_df[plot_df["inactive_beta_mode"] == inactive_mode].copy()
+    if plot_df.empty:
+        return
     method_meta = (
-        plot_df[["method", "penalty_order", "method_order", "rho_order"]]
+        plot_df[["method", "method_order", "rho_order"]]
         .drop_duplicates()
-        .sort_values(["penalty_order", "method_order", "rho_order", "method"])
+        .sort_values(["method_order", "rho_order", "method"])
     )
     methods = method_meta["method"].tolist()
     panel_specs = [
-        ("n_train", "cindex_ipcw_mean", "IPCW C-index vs training n"),
-        ("n_train", "ibs_mean", "IBS vs training n"),
-        ("n_features", "cindex_ipcw_mean", "IPCW C-index vs p"),
-        ("n_features", "ibs_mean", "IBS vs p"),
+        ("n_train", "cindex_ipcw_mean"),
+        ("n_train", "ibs_mean"),
+        ("n_features", "cindex_ipcw_mean"),
+        ("n_features", "ibs_mean"),
     ]
 
-    fig, axes = plt.subplots(len(families), 4, figsize=(22, 4.2 * len(families)), constrained_layout=False)
-    if len(families) == 1:
-        axes = np.asarray([axes])
+    fig, axes = plt.subplots(1, 4, figsize=(22, 4.8), constrained_layout=False)
+    axes = np.asarray([axes])
 
     legend_handles = {}
 
-    for row_idx, family in enumerate(families):
-        family_df = plot_df[plot_df["family"] == family]
-        for col_idx, (x_col, y_col, title) in enumerate(panel_specs):
-            ax = axes[row_idx, col_idx]
-            agg = (
-                family_df.groupby([x_col, "method"], dropna=False)[y_col]
+    mode_df = plot_df
+    for col_idx, (x_col, y_col) in enumerate(panel_specs):
+        ax = axes[0, col_idx]
+        y_std_col = y_col.replace("_mean", "_std")
+        grouped = mode_df.groupby([x_col, "method"], dropna=False)
+        agg = grouped[y_col].mean().reset_index(name=y_col)
+        if y_std_col in mode_df.columns and "n_runs" in mode_df.columns:
+            ci = (
+                grouped[[y_std_col, "n_runs"]]
                 .mean()
                 .reset_index()
-                .sort_values([x_col, "method"])
             )
-            for method in methods:
-                sub = agg[agg["method"] == method]
-                if sub.empty:
-                    continue
-                color, linestyle = method_style(method)
-                (line,) = ax.plot(
-                    sub[x_col].to_numpy(),
-                    sub[y_col].to_numpy(),
-                    marker="o",
-                    linewidth=2.1 if ("lasso" in method or method == "baseline") else 1.8,
-                    markersize=4,
+            ci["ci_half_width"] = 1.96 * ci[y_std_col] / np.sqrt(np.maximum(ci["n_runs"], 1.0))
+            agg = agg.merge(ci[[x_col, "method", "ci_half_width"]], on=[x_col, "method"], how="left")
+        else:
+            agg["ci_half_width"] = np.nan
+        agg = agg.sort_values([x_col, "method"])
+        for method in methods:
+            sub = agg[agg["method"] == method]
+            if sub.empty:
+                continue
+            color, linestyle = method_style(method)
+            x_vals = sub[x_col].to_numpy(dtype=float)
+            y_vals = sub[y_col].to_numpy(dtype=float)
+            ci_vals = sub["ci_half_width"].to_numpy(dtype=float)
+            valid_ci = np.isfinite(ci_vals)
+            if np.any(valid_ci):
+                ax.fill_between(
+                    x_vals[valid_ci],
+                    (y_vals - ci_vals)[valid_ci],
+                    (y_vals + ci_vals)[valid_ci],
                     color=color,
-                    linestyle=linestyle,
-                    label=method,
+                    alpha=0.14,
+                    linewidth=0.0,
                 )
-                legend_handles.setdefault(method, line)
-            if row_idx == 0:
-                ax.set_title(title)
-            if col_idx == 0:
-                ax.set_ylabel(f"{family}\nIPCW C-index")
-            elif col_idx == 1:
-                ax.set_ylabel("IBS")
-            elif col_idx == 2:
-                ax.set_ylabel("IPCW C-index")
-            else:
-                ax.set_ylabel("IBS")
-            ax.set_xlabel("training n" if x_col == "n_train" else "p")
-            ax.grid(alpha=0.22, linewidth=0.6)
+            (line,) = ax.plot(
+                x_vals,
+                y_vals,
+                marker="o",
+                linewidth=2.1 if ("lasso" in method or method == "baseline") else 1.8,
+                markersize=4,
+                color=color,
+                linestyle=linestyle,
+                label=method,
+            )
+            legend_handles.setdefault(method, line)
+        if col_idx == 0:
+            ax.set_ylabel("C-index", fontsize=13)
+        elif col_idx == 1:
+            ax.set_ylabel("Integrated Brier Score", fontsize=13)
+        elif col_idx == 2:
+            ax.set_ylabel("C-index", fontsize=13)
+        else:
+            ax.set_ylabel("Integrated Brier Score", fontsize=13)
+        ax.set_xlabel(
+            "Training Samples ($n_{train}$)" if x_col == "n_train" else "Number of Features ($p$)",
+            fontsize=13,
+        )
+        if x_col == "n_train":
+            x_ticks = sorted(mode_df["n_train"].dropna().astype(int).unique().tolist())
+            if x_ticks:
+                ax.set_xticks(x_ticks)
+                ax.set_xlim(min(x_ticks), max(x_ticks))
+        elif x_col == "n_features":
+            x_ticks = sorted(mode_df["n_features"].dropna().astype(int).unique().tolist())
+            if x_ticks:
+                ax.set_xticks(x_ticks)
+                ax.set_xlim(min(x_ticks), max(x_ticks))
+        ax.tick_params(axis="both", labelsize=11)
+        ax.grid(alpha=0.22, linewidth=0.6)
 
-    total_vals = sorted(plot_df["total_samples"].unique().tolist()) if "total_samples" in plot_df.columns else []
-    total_text = f", total N={total_vals[0]}" if len(total_vals) == 1 else ""
     fig.suptitle(
-        f"Simulation Summary by Model Family\n{title_suffix}{total_text}",
+        "Effect of Knowledge Augmentation on Survival Models",
         y=0.98,
+        fontsize=18,
     )
     fig.legend(
         [legend_handles[m] for m in methods if m in legend_handles],
         [m for m in methods if m in legend_handles],
-        loc="lower center",
-        ncol=min(4, max(1, len(methods))),
+        loc="center left",
+        ncol=1,
         frameon=False,
-        bbox_to_anchor=(0.5, -0.01),
+        bbox_to_anchor=(0.84, 0.5),
     )
-    fig.subplots_adjust(bottom=0.12, top=0.92, wspace=0.25, hspace=0.38)
+    fig.subplots_adjust(bottom=0.16, top=0.86, left=0.08, right=0.84, wspace=0.25)
     fig.savefig(output_path, dpi=200, bbox_inches="tight")
     plt.close(fig)
+
+
+def save_cox_baseline_cindex_png(summary: pd.DataFrame, output_path: Path) -> Optional[Path]:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if summary.empty:
+        return None
+
+    summary = select_best_penalty_summary(summary)
+    plot_df = summary.copy()
+    plot_df = plot_df[plot_df["prior_name"] == "none"].copy()
+    plot_df = plot_df[plot_df["model_name"].isin(["cox_lasso", "cox_adaptive_lasso"])].copy()
+    if plot_df.empty:
+        return None
+
+    label_map = {
+        "cox_lasso": "Elastic-Net CoxPH",
+        "cox_adaptive_lasso": "Adaptive Lasso CoxPH",
+    }
+    color_map = {
+        "cox_lasso": "#4d4d4d",
+        "cox_adaptive_lasso": "#31a354",
+    }
+    linestyle_map = {
+        "cox_lasso": "-",
+        "cox_adaptive_lasso": "--",
+    }
+    mode_df = plot_df[plot_df["inactive_beta_mode"] == "sparse"].copy()
+    if mode_df.empty:
+        return None
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 5.0), constrained_layout=False)
+
+    legend_handles: Dict[str, object] = {}
+
+    panel_specs = [
+        (
+            axes[0],
+            mode_df.copy(),
+            "n_train",
+            "Training Samples ($n_{train}$)",
+            "",
+        ),
+        (
+            axes[1],
+            mode_df.copy(),
+            "n_features",
+            "Number of Features ($p$)",
+            "",
+        ),
+    ]
+
+    for ax, sub_df, x_col, x_label, title in panel_specs:
+        grouped = sub_df.groupby([x_col, "model_name"], dropna=False)
+        agg = grouped["cindex_ipcw_mean"].mean().reset_index(name="cindex_ipcw_mean")
+        ci = grouped[["cindex_ipcw_std", "n_runs"]].mean().reset_index()
+        ci["ci_half_width"] = 1.96 * ci["cindex_ipcw_std"] / np.sqrt(np.maximum(ci["n_runs"], 1.0))
+        agg = agg.merge(ci[[x_col, "model_name", "ci_half_width"]], on=[x_col, "model_name"], how="left")
+
+        for model_name in ["cox_lasso", "cox_adaptive_lasso"]:
+            sub = agg[agg["model_name"] == model_name].sort_values(x_col)
+            if sub.empty:
+                continue
+            x_vals = sub[x_col].to_numpy(dtype=float)
+            y_vals = sub["cindex_ipcw_mean"].to_numpy(dtype=float)
+            ci_vals = sub["ci_half_width"].to_numpy(dtype=float)
+            color = color_map[model_name]
+            linestyle = linestyle_map[model_name]
+            label = label_map[model_name]
+
+            valid_ci = np.isfinite(ci_vals)
+            if np.any(valid_ci):
+                ax.fill_between(
+                    x_vals[valid_ci],
+                    (y_vals - ci_vals)[valid_ci],
+                    (y_vals + ci_vals)[valid_ci],
+                    color=color,
+                    alpha=0.12,
+                    linewidth=0.0,
+                )
+            (line,) = ax.plot(
+                x_vals,
+                y_vals,
+                marker="o",
+                linewidth=2.2,
+                markersize=4.5,
+                color=color,
+                linestyle=linestyle,
+                label=label,
+            )
+            legend_handles.setdefault(label, line)
+
+        ax.set_ylabel("C-index", fontsize=18)
+        ax.set_xlabel(x_label, fontsize=18)
+        ax.tick_params(axis="both", labelsize=16)
+        ax.grid(alpha=0.22, linewidth=0.6)
+        x_ticks = sorted(sub_df[x_col].dropna().astype(int).unique().tolist())
+        if x_ticks:
+            ax.set_xticks(x_ticks)
+            ax.set_xlim(min(x_ticks), max(x_ticks))
+        if title:
+            ax.set_title(title, fontsize=17)
+
+    fig.legend(
+        [legend_handles[k] for k in ["Elastic-Net CoxPH", "Adaptive Lasso CoxPH"] if k in legend_handles],
+        [k for k in ["Elastic-Net CoxPH", "Adaptive Lasso CoxPH"] if k in legend_handles],
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.98),
+        ncol=2,
+        frameon=False,
+        fontsize=17,
+    )
+    fig.subplots_adjust(top=0.84, bottom=0.16, left=0.09, right=0.98, wspace=0.26)
+    fig.savefig(output_path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
 
 
 def save_summary_png(summary: pd.DataFrame, output_path: Path) -> List[Path]:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if summary.empty:
-        save_summary_png_single(summary, output_path, "No settings available")
+        save_summary_png_single(summary, output_path, "No family", "No mode")
         return [output_path]
 
+    summary = select_best_penalty_summary(summary)
     saved_paths: List[Path] = []
     stem = output_path.stem
     suffix = output_path.suffix or ".png"
     parent = output_path.parent
 
-    setting_df = (
-        summary[["n_active", "covariate_kind", "l1_ratio"]]
-        .assign(inactive_beta_mode=summary["inactive_beta_mode"])
+    family_df = summary[["model_name"]].drop_duplicates().copy()
+    family_df["family"] = family_df["model_name"].map(family_label)
+    families = (
+        family_df["family"]
         .drop_duplicates()
-        .sort_values(["n_active", "covariate_kind", "inactive_beta_mode", "l1_ratio"])
+        .tolist()
     )
-    for row in setting_df.itertuples(index=False):
-        n_active = int(row.n_active)
-        cov_kind = str(row.covariate_kind)
-        inactive_mode = str(row.inactive_beta_mode)
-        l1_ratio = float(row.l1_ratio)
-        subset = summary[
-            (summary["n_active"] == n_active)
-            & (summary["covariate_kind"] == cov_kind)
-            & (summary["inactive_beta_mode"] == inactive_mode)
-            & (summary["l1_ratio"] == l1_ratio)
-        ].copy()
-        if subset.empty:
-            continue
-        penalty_slug = penalty_label(l1_ratio).replace(" ", "_").replace("(", "").replace(")", "").replace(".", "p")
-        setting_path = parent / f"{stem}_s{n_active}_{cov_kind}_{inactive_mode}_{penalty_slug}{suffix}"
-        title_suffix = (
-            f"Setting: s={n_active}, covariance={cov_kind}, inactive={inactive_mode}, "
-            f"penalty={penalty_label(l1_ratio)}"
-        )
-        save_summary_png_single(subset, setting_path, title_suffix)
-        saved_paths.append(setting_path)
+    for family in sorted(families, key=family_display_order):
+        family_subset = summary[summary["model_name"].map(family_label) == family].copy()
+        for inactive_mode in ["sparse", "noisy"]:
+            subset = family_subset[family_subset["inactive_beta_mode"] == inactive_mode].copy()
+            if subset.empty:
+                continue
+            family_slug = family.lower().replace(" ", "_")
+            setting_path = parent / f"{stem}_{family_slug}_{inactive_mode}_elastic_net_best{suffix}"
+            save_summary_png_single(subset, setting_path, family, inactive_mode)
+            saved_paths.append(setting_path)
+    baseline_cindex_path = parent / f"{stem}_coxph_baselines_cindex{suffix}"
+    saved_baseline = save_cox_baseline_cindex_png(summary, baseline_cindex_path)
+    if saved_baseline is not None:
+        saved_paths.append(saved_baseline)
     return saved_paths
 
 
 def save_data_overview_png(args: argparse.Namespace, output_path: Path) -> Path:
+    from lifelines import KaplanMeierFitter
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     scenarios = build_scenarios(args)
     if not scenarios:
@@ -1417,7 +1558,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument(
         "--models",
         type=str,
-        default="cox_lasso,cox_adaptive_lasso,weibull_aft,weibull_aft_adaptive_lasso,cox_weighted,weibull_aft_weighted,cox_kasurv,weibull_aft_kasurv,survival_forest,survival_forest_weighted",
+        default="cox_lasso,cox_adaptive_lasso,cox_weighted,survival_forest,survival_forest_weighted",
     )
     p.add_argument("--rho-list", type=str, default="1.0,0.9,0.7,0.5")
     p.add_argument(

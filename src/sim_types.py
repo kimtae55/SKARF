@@ -12,7 +12,6 @@ class Scenario:
     train_size: int
     n_features: int
     n_active: int
-    covariate_kind: str
     inactive_beta_mode: str
 
 
@@ -30,15 +29,14 @@ class Dataset:
 class PriorSpec:
     name: str
     uses_uncertainty: bool
-    kind: str  # float_score | rank
+    kind: str  # float_score
 
 
 @dataclass(frozen=True)
 class ModelSpec:
     name: str
-    family: str  # cox | aft
+    family: str  # cox | forest
     weighted: bool
-    conflict_adaptive: bool = False
 
 
 @dataclass
@@ -49,7 +47,6 @@ class ExperimentRecord:
     total_samples: int
     n_features: int
     n_active: int
-    covariate_kind: str
     inactive_beta_mode: str
     prior_name: str
     rho: str

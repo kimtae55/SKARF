@@ -29,8 +29,8 @@ Environment overrides:
 EOF
 }
 
-PROVIDER=""
-MODEL=""
+PROVIDER="openai"
+MODEL="gpt-5.4"
 DATASET="ADNI"
 STAGE1_OUT=""
 STAGE2_OUT=""

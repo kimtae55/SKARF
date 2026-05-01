@@ -23,52 +23,17 @@ import re
 from pathlib import Path
 from typing import Any
 
+from tqdm.auto import tqdm
+
+from kasurv.adni_subset import get_adni_stage2_definitions
+
 STAGE1_DEFAULT = Path("results/stage1/adni_stage1.json")
 OUTDIR = Path("results/stage2")
 TEMPERATURE = 0.0
 MAX_TOKENS = 4000
 
-DATASET_DEFINITIONS = {
-    "ADNI": {
-        "outcome": {
-            "name": "Alzheimer's disease",
-            "definition": "clinical diagnosis of Alzheimer's disease conversion during follow-up",
-            "concept_type": "disease",
-        },
-        "features": {
-            "apoe4": {
-                "name": "APOE4",
-                "definition": "APOE epsilon-4 carrier status or APOE epsilon-4 allele, not generic APOE protein abundance unless the article clearly refers to the epsilon-4 genotype or carrier status",
-                "concept_type": "gene_variant",
-                "feature_to_concept_relation": "is_variant_of",
-            },
-            "age": {
-                "name": "age",
-                "definition": "participant baseline biological age in years, not age-related diseases or general aging as a disease label",
-                "concept_type": "clinical_covariate",
-                "feature_to_concept_relation": "measures",
-            },
-            "sex": {
-                "name": "sex",
-                "definition": "participant biological sex, not sexual disease or sexual behavior",
-                "concept_type": "clinical_covariate",
-                "feature_to_concept_relation": "demographic_attribute",
-            },
-            "fdg": {
-                "name": "FDG",
-                "definition": "FDG-PET cerebral glucose metabolism imaging biomarker, not a gene named fdg",
-                "concept_type": "imaging_biomarker",
-                "feature_to_concept_relation": "measures",
-            },
-            "education": {
-                "name": "education",
-                "definition": "years of education or educational attainment, not an education intervention or schooling policy",
-                "concept_type": "clinical_covariate",
-                "feature_to_concept_relation": "demographic_attribute",
-            },
-        },
-    }
-}
+DATASET_DEFINITIONS = {"ADNI": get_adni_stage2_definitions()}
+
 
 RELATION_TYPES = [
     "risk_factor_for",
@@ -458,7 +423,8 @@ def build_stage2_bundle(stage1: dict[str, Any], provider: str, model: str, stage
     }
 
     features = {}
-    for feature_key, feature_record in stage1["features"].items():
+    feature_items = list(stage1["features"].items())
+    for feature_key, feature_record in tqdm(feature_items, desc=f"Stage 2 [{dataset}]", unit="feature"):
         feature_meta = dataset_defs["features"][feature_key]
         features[feature_key] = process_feature(llm, dataset, outcome, feature_key, feature_meta, feature_record)
 

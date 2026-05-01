@@ -1,0 +1,176 @@
+Metadata-Version: 2.4
+Name: kasurv
+Version: 0.1.0
+Summary: Knowledge-augmented survival modeling with LLM-assisted evidence processing
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+License-File: LICENSE
+Requires-Dist: requests
+Requires-Dist: openai
+Requires-Dist: anthropic
+Requires-Dist: neo4j
+Requires-Dist: numpy
+Requires-Dist: pandas
+Requires-Dist: networkx
+Requires-Dist: scikit-learn
+Requires-Dist: lifelines
+Requires-Dist: scikit-survival
+Dynamic: license-file
+
+# KASurv
+
+Knowledge-augmented survival modeling for structured data.
+
+## Current pipeline
+
+The current implementation has four stages.
+
+1. Stage 1: retrieve external evidence from PubTator3, with PubMed fallback when PubTator3 does not return a useful entity or relation signal.
+2. Stage 2: use an LLM to validate PubTator3 mappings or canonicalize PubMed fallback evidence into deterministic relation records.
+3. Stage 3: build a Neo4j knowledge graph and compute deterministic feature-level or group-level scores.
+4. Stage 4: fit survival learners using the Stage 3 scores.
+
+Only Stage 2 uses an LLM. Stages 1, 3, and 4 are deterministic once the evidence records are fixed.
+
+## Local install
+
+From the repository root:
+
+```bash
+pip install -e .
+```
+
+This installs the local `kasurv` package in editable mode.
+
+## Required environment variables
+
+### LLM provider
+
+For OpenAI:
+
+```bash
+export OPENAI_API_KEY='your_key_here'
+```
+
+For Anthropic:
+
+```bash
+export ANTHROPIC_API_KEY='your_key_here'
+```
+
+### Neo4j
+
+Stage 3 requires a running Neo4j instance.
+
+Set these if you are not using the defaults:
+
+```bash
+export NEO4J_URI='bolt://localhost:7687'
+export NEO4J_USERNAME='neo4j'
+export NEO4J_PASSWORD='your_password_here'
+export NEO4J_DATABASE='neo4j'
+```
+
+## End-to-end ADNI example
+
+A runnable example is provided at:
+
+- [examples/main.py](/Users/taehyo/Local_Document/github_repos/KASurv/examples/main.py)
+
+It uses the current ADNI test subset:
+
+- `APOE4`
+- `AGE`
+- `PTGENDER`
+- `PTEDUCAT`
+- `FDG_bl`
+
+and fits:
+
+- adaptive lasso Cox
+- adaptive group-aware Cox
+- random survival forest
+- slanted random survival forest
+
+### OpenAI example
+
+```bash
+python examples/main.py \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password your_password_here
+```
+
+### Anthropic example
+
+```bash
+python examples/main.py \
+  --provider anthropic \
+  --model claude-sonnet-4-5 \
+  --neo4j-password your_password_here
+```
+
+The example will:
+
+1. build the Stage 1 evidence bundle;
+2. run Stage 2 LLM validation/canonicalization;
+3. build the Neo4j graph;
+4. compute feature-level and group-level scores;
+5. load `data/ADNI/adni_baseline_imputed.csv`;
+6. split the ADNI data into train and test sets;
+7. fit the four Stage 4 learners;
+8. print test-set C-index values.
+
+## Package API
+
+Minimal usage:
+
+```python
+from kasurv import build
+
+kg = build(
+    dataset="ADNI",
+    provider="openai",
+    model="gpt-5.4",
+    neo4j_password="your_password_here",
+)
+
+cox_w, rsf_w = kg.score(group=False)
+cox_wg, rsf_wg = kg.score(group=True)
+print(kg.last_score_info)
+```
+
+## Current scoring behavior
+
+### `kg.score(group=False)`
+
+Returns:
+
+- `cox_w`: feature-level Cox penalty weights, computed as `1 - s(feature)`
+- `rsf_w`: feature-level RSF proposal scores, computed as `s(feature)`
+
+### `kg.score(group=True)`
+
+Attempts grouped scoring with spectral clustering on the retained feature set.
+
+If stable group structure exists, it returns:
+
+- `cox_wg`: group-level Cox penalty weights, computed as `1 - s(group)`
+- `rsf_wg`: group-level RSF proposal scores, computed as `s(group)`
+
+If group structure is weak or unstable, it automatically falls back to the feature-level result.
+
+Extra details are stored in:
+
+```python
+kg.last_score_info
+```
+
+## Output files
+
+By default, `build(...)` writes:
+
+- `results/stage1/adni_stage1.json`
+- `results/stage2/adni_stage2_<provider>.json`
+
+The Neo4j graph is written to your configured Neo4j database.

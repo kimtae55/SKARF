@@ -13,12 +13,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import time
+import warnings
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
 import requests
+from tqdm.auto import tqdm
+
+from kasurv.adni_subset import get_adni_stage1_dataset
 
 PUBTATOR_AUTOCOMPLETE_URL = "https://www.ncbi.nlm.nih.gov/research/pubtator3-api/entity/autocomplete/"
 PUBTATOR_RELATIONS_URL = "https://www.ncbi.nlm.nih.gov/research/pubtator3-api/relations"
@@ -28,31 +34,60 @@ PUBMED_EFETCH_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 TIMEOUT = 60
 USER_AGENT = "KASurv-stage1/1.0"
 OUTDIR = Path("results/stage1")
+MAX_RETRIES = 6
+BASE_BACKOFF = 1.5
+NCBI_API_KEY = os.environ.get("NCBI_API_KEY")
+NCBI_EMAIL = os.environ.get("NCBI_EMAIL")
 
-DATASETS = {
-    "ADNI": {
-        "outcome": {"name": "Alzheimer's disease", "concept": "disease"},
-        "features": {
-            "apoe4": {"name": "APOE4", "concept": "gene"},
-            "age": {"name": "age", "concept": None},
-            "sex": {"name": "sex", "concept": None},
-            "fdg": {"name": "FDG", "concept": None},
-            "education": {"name": "education", "concept": None},
-        },
-    },
-}
+DATASETS = {"ADNI": get_adni_stage1_dataset()}
+
+
+def _request(url: str, expect_json: bool, **params: Any) -> Any:
+    request_params = dict(params)
+    if "eutils.ncbi.nlm.nih.gov" in url:
+        if NCBI_API_KEY:
+            request_params.setdefault("api_key", NCBI_API_KEY)
+        if NCBI_EMAIL:
+            request_params.setdefault("email", NCBI_EMAIL)
+
+    headers = {"User-Agent": USER_AGENT}
+    last_error: Exception | None = None
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = requests.get(url, params=request_params, headers=headers, timeout=TIMEOUT)
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
+                sleep_s = float(retry_after) if retry_after else BASE_BACKOFF * (2**attempt)
+                time.sleep(min(sleep_s, 60.0))
+                continue
+            response.raise_for_status()
+            return response.json() if expect_json else response.text
+        except requests.exceptions.HTTPError as exc:
+            last_error = exc
+            status = exc.response.status_code if exc.response is not None else None
+            if status == 429 and attempt < MAX_RETRIES - 1:
+                retry_after = exc.response.headers.get("Retry-After") if exc.response is not None else None
+                sleep_s = float(retry_after) if retry_after else BASE_BACKOFF * (2**attempt)
+                time.sleep(min(sleep_s, 60.0))
+                continue
+            raise
+        except requests.exceptions.RequestException as exc:
+            last_error = exc
+            if attempt < MAX_RETRIES - 1:
+                time.sleep(min(BASE_BACKOFF * (2**attempt), 30.0))
+                continue
+            raise
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"Request failed for {url}")
 
 
 def get_json(url: str, **params: Any) -> Any:
-    response = requests.get(url, params=params, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
-    response.raise_for_status()
-    return response.json()
+    return _request(url, expect_json=True, **params)
 
 
 def get_text(url: str, **params: Any) -> str:
-    response = requests.get(url, params=params, headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT)
-    response.raise_for_status()
-    return response.text
+    return _request(url, expect_json=False, **params)
 
 
 def as_list(payload: Any) -> list[Any]:
@@ -166,7 +201,17 @@ def pubmed_search(feature: str, outcome: str, retmax: int = 20) -> list[str]:
 def pubmed_fetch_abstracts(pmids: list[str]) -> list[dict[str, str]]:
     if not pmids:
         return []
-    xml_text = get_text(PUBMED_EFETCH_URL, db="pubmed", id=",".join(pmids), retmode="xml")
+    try:
+        xml_text = get_text(PUBMED_EFETCH_URL, db="pubmed", id=",".join(pmids), retmode="xml")
+    except requests.exceptions.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status == 429:
+            warnings.warn(
+                f"PubMed efetch rate-limited for PMID batch {pmids[:5]}. Continuing with empty fallback abstracts.",
+                RuntimeWarning,
+            )
+            return []
+        raise
     root = ET.fromstring(xml_text)
     records: list[dict[str, str]] = []
     for article in root.findall(".//PubmedArticle"):
@@ -252,7 +297,8 @@ def build_stage1_bundle(dataset: str = "ADNI", autocomplete_limit: int = 10, pub
     selected_outcome = pick_best_candidate(outcome_candidates_raw, outcome_cfg["name"], outcome_cfg.get("concept"))
 
     features = {}
-    for feature_key in cfg["features"]:
+    feature_keys = list(cfg["features"])
+    for feature_key in tqdm(feature_keys, desc=f"Stage 1 [{dataset}]", unit="feature"):
         features[feature_key] = build_feature_bundle(dataset, feature_key, autocomplete_limit, pubmed_retmax)
 
     return {

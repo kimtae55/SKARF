@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,11 @@ RELATION_TYPES = [
     "not_associated_with",
     "biomarker_of",
     "measure_of",
+    "involved_in",
+    "part_of",
+    "affects",
+    "expressed_in",
+    "located_in",
 ]
 POLARITIES = ["support", "contradict", "unclear"]
 VALIDATION_DECISIONS = ["accept", "reject"]
@@ -101,6 +107,89 @@ def parse_json_object(text: str) -> dict[str, Any]:
     if not match:
         raise ValueError(f"No JSON object found in LLM response: {text[:400]}")
     return json.loads(match.group(0))
+
+
+def slugify(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(value).lower()).strip("_")
+
+
+def feature_node_id(dataset: str, feature_key: str) -> str:
+    return f"dataset:{dataset}:feature:{slugify(feature_key)}"
+
+
+def concept_node_id(dataset: str, concept_name: str, concept_type: str) -> str:
+    return f"dataset:{dataset}:concept:{slugify(concept_type)}:{slugify(concept_name)}"
+
+
+def outcome_node_id(dataset: str, outcome_name: str) -> str:
+    return f"dataset:{dataset}:outcome:{slugify(outcome_name)}"
+
+
+def paper_node_id(pmid: str) -> str:
+    return f"paper:{slugify(pmid) if pmid else 'unknown'}"
+
+
+def claim_node_id(dataset: str, feature_key: str, record: dict[str, Any], index: int) -> str:
+    basis = json.dumps(
+        {
+            "dataset": dataset,
+            "feature_key": feature_key,
+            "pmid": record.get("pmid"),
+            "title": record.get("title"),
+            "relation_type": record.get("relation_type"),
+            "polarity": record.get("polarity"),
+            "bridge_concepts": record.get("bridge_concepts", []),
+            "index": index,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    digest = hashlib.sha1(basis.encode("utf-8")).hexdigest()[:16]
+    return f"dataset:{dataset}:claim:{digest}"
+
+
+def normalize_concept(
+    dataset: str,
+    concept: dict[str, Any] | None,
+    *,
+    fallback_name: str,
+    fallback_type: str,
+    source: str,
+) -> dict[str, Any]:
+    raw = concept or {}
+    name = str(raw.get("name") or fallback_name).strip()
+    concept_type = str(raw.get("type") or fallback_type).strip()
+    return {
+        "id": str(raw.get("id") or concept_node_id(dataset, name, concept_type)),
+        "name": name,
+        "type": concept_type,
+        "source": str(raw.get("source") or source),
+    }
+
+
+def normalize_bridge_concepts(dataset: str, values: Any) -> list[dict[str, Any]]:
+    bridges: list[dict[str, Any]] = []
+    if not isinstance(values, list):
+        return bridges
+    for raw in values:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name", "")).strip()
+        concept_type = str(raw.get("type", "biomedical_concept")).strip()
+        if not name:
+            continue
+        feature_to_bridge = str(raw.get("feature_to_bridge_relation", "associated_with"))
+        bridge_to_outcome = str(raw.get("bridge_to_outcome_relation", "associated_with"))
+        bridges.append(
+            {
+                "id": str(raw.get("id") or concept_node_id(dataset, name, concept_type)),
+                "name": name,
+                "type": concept_type,
+                "feature_to_bridge_relation": validate_choice(feature_to_bridge, RELATION_TYPES, "feature_to_bridge_relation"),
+                "bridge_to_outcome_relation": validate_choice(bridge_to_outcome, RELATION_TYPES, "bridge_to_outcome_relation"),
+            }
+        )
+    return bridges
 
 
 def load_stage1(path: Path) -> dict[str, Any]:
@@ -172,7 +261,15 @@ Return one JSON object with exactly these keys:
       "relation_type": one of {RELATION_TYPES},
       "polarity": one of {POLARITIES},
       "keep": true or false,
-      "reason": "short reason"
+      "reason": "short reason",
+      "bridge_concepts": [
+        {{
+          "name": "...",
+          "type": "...",
+          "feature_to_bridge_relation": one of {RELATION_TYPES},
+          "bridge_to_outcome_relation": one of {RELATION_TYPES}
+        }}
+      ]
     }}
   ]
 }}
@@ -183,6 +280,8 @@ Rules:
 - relation_type must be chosen from the allowed list only.
 - polarity means whether the paper supports relevance, contradicts relevance, or is unclear.
 - keep should be true only when the paper is relevant to the intended feature and outcome meanings.
+- bridge_concepts should contain at most 2 intermediate canonical concepts that connect the feature concept to the outcome concept.
+- If no intermediate concept is clearly justified, return an empty list for bridge_concepts.
 """.strip()
 
 
@@ -202,7 +301,8 @@ Output JSON:
       "relation_type": "associated_with",
       "polarity": "support",
       "keep": true,
-      "reason": "Article discusses sex differences in Alzheimer's disease."
+      "reason": "Article discusses sex differences in Alzheimer's disease.",
+      "bridge_concepts": []
     }
   ]
 }
@@ -222,7 +322,15 @@ Output JSON:
       "relation_type": "biomarker_of",
       "polarity": "support",
       "keep": true,
-      "reason": "Article uses FDG-PET as an Alzheimer's disease biomarker."
+      "reason": "Article uses FDG-PET as an Alzheimer's disease biomarker.",
+      "bridge_concepts": [
+        {
+          "name": "cerebral glucose hypometabolism",
+          "type": "pathophysiology",
+          "feature_to_bridge_relation": "measure_of",
+          "bridge_to_outcome_relation": "associated_with"
+        }
+      ]
     }
   ]
 }
@@ -273,7 +381,15 @@ Return one JSON object with exactly these keys:
       "relation_type": one of {RELATION_TYPES},
       "polarity": one of {POLARITIES},
       "keep": true or false,
-      "reason": "short reason"
+      "reason": "short reason",
+      "bridge_concepts": [
+        {{
+          "name": "...",
+          "type": "...",
+          "feature_to_bridge_relation": one of {RELATION_TYPES},
+          "bridge_to_outcome_relation": one of {RELATION_TYPES}
+        }}
+      ]
     }}
   ]
 }}
@@ -284,6 +400,8 @@ Rules:
 - relation_type must be chosen from the allowed list only.
 - polarity means whether the paper supports relevance, contradicts relevance, or is unclear.
 - keep should be true only if the article is about the intended feature meaning and the intended outcome.
+- bridge_concepts should contain at most 2 intermediate canonical concepts that connect the feature concept to the outcome concept.
+- If no intermediate concept is clearly justified, return an empty list for bridge_concepts.
 """.strip()
 
 
@@ -293,20 +411,32 @@ def validate_choice(value: str, allowed: list[str], field: str) -> str:
     return value
 
 
-def normalize_paper_record(record: dict[str, Any], source: str, default_feature_to_concept: str | None = None) -> dict[str, Any]:
-    return {
+def normalize_paper_record(dataset: str, record: dict[str, Any], source: str, default_feature_to_concept: str | None = None) -> dict[str, Any]:
+    normalized = {
         "pmid": str(record.get("pmid", "")),
         "title": str(record.get("title", "")),
         "source": source,
         "feature_to_concept_relation": str(record.get("feature_to_concept_relation") or default_feature_to_concept or ""),
-        "relation_type": validate_choice(str(record.get("relation_type", "unclear")), RELATION_TYPES, "relation_type"),
+        "relation_type": validate_choice(str(record.get("relation_type", "associated_with")), RELATION_TYPES, "relation_type"),
         "polarity": validate_choice(str(record.get("polarity", "unclear")), POLARITIES, "polarity"),
         "keep": bool(record.get("keep", False)),
         "reason": str(record.get("reason", "")),
+        "bridge_concepts": [],
     }
+    normalized["bridge_concepts"] = normalize_bridge_concepts(dataset, record.get("bridge_concepts", []))
+    return normalized
 
 
-def aggregate_feature(feature_key: str, feature_meta: dict[str, Any], canonical_feature: dict[str, Any], canonical_outcome: dict[str, Any], paper_records: list[dict[str, Any]], feature_match_decision: str) -> dict[str, Any]:
+def aggregate_feature(
+    dataset: str,
+    feature_key: str,
+    feature_meta: dict[str, Any],
+    canonical_feature: dict[str, Any],
+    canonical_outcome: dict[str, Any],
+    outcome_name: str,
+    paper_records: list[dict[str, Any]],
+    feature_match_decision: str,
+) -> dict[str, Any]:
     kept = [r for r in paper_records if r["keep"]]
     support = sum(r["polarity"] == "support" for r in kept)
     contradict = sum(r["polarity"] == "contradict" for r in kept)
@@ -319,18 +449,55 @@ def aggregate_feature(feature_key: str, feature_meta: dict[str, Any], canonical_
         exclusion_reason = "direct_support_and_contradiction_conflict"
 
     edge_stats: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for record in kept:
-        edge1 = (
-            f"feature:{feature_key}",
-            f"concept:{canonical_feature['name']}",
-            record["feature_to_concept_relation"] or feature_meta["feature_to_concept_relation"],
-        )
-        edge2 = (
-            f"concept:{canonical_feature['name']}",
-            f"outcome:{canonical_outcome['name']}",
-            record["relation_type"],
-        )
-        for edge in (edge1, edge2):
+    concept_index: dict[str, dict[str, Any]] = {
+        canonical_feature["id"]: canonical_feature,
+        canonical_outcome["id"]: canonical_outcome,
+    }
+    claims: list[dict[str, Any]] = []
+
+    for idx, record in enumerate(kept):
+        for bridge in record.get("bridge_concepts", []):
+            concept_index[bridge["id"]] = {
+                "id": bridge["id"],
+                "name": bridge["name"],
+                "type": bridge["type"],
+                "source": "stage2_bridge_concept",
+            }
+
+        edge_defs = [
+            (
+                feature_node_id(dataset, feature_key),
+                canonical_feature["id"],
+                record["feature_to_concept_relation"] or feature_meta["feature_to_concept_relation"],
+            )
+        ]
+        bridge_concepts = record.get("bridge_concepts", [])
+        if bridge_concepts:
+            for bridge in bridge_concepts:
+                edge_defs.append(
+                    (
+                        canonical_feature["id"],
+                        bridge["id"],
+                        bridge["feature_to_bridge_relation"],
+                    )
+                )
+                edge_defs.append(
+                    (
+                        bridge["id"],
+                        canonical_outcome["id"],
+                        bridge["bridge_to_outcome_relation"],
+                    )
+                )
+        else:
+            edge_defs.append(
+                (
+                    canonical_feature["id"],
+                    canonical_outcome["id"],
+                    record["relation_type"],
+                )
+            )
+
+        for edge in edge_defs:
             if edge not in edge_stats:
                 edge_stats[edge] = {
                     "source": edge[0],
@@ -342,6 +509,27 @@ def aggregate_feature(feature_key: str, feature_meta: dict[str, Any], canonical_
                 }
             bucket = f"{record['polarity']}_pmids"
             edge_stats[edge][bucket].append(record["pmid"])
+
+        claims.append(
+            {
+                "id": claim_node_id(dataset, feature_key, record, idx),
+                "dataset": dataset,
+                "feature_key": feature_key,
+                "feature_id": feature_node_id(dataset, feature_key),
+                "feature_concept_id": canonical_feature["id"],
+                "outcome_concept_id": canonical_outcome["id"],
+                "outcome_id": outcome_node_id(dataset, outcome_name),
+                "paper_id": paper_node_id(record["pmid"]),
+                "pmid": record["pmid"],
+                "title": record["title"],
+                "relation_type": record["relation_type"],
+                "polarity": record["polarity"],
+                "source": record["source"],
+                "reason": record["reason"],
+                "feature_to_concept_relation": record["feature_to_concept_relation"] or feature_meta["feature_to_concept_relation"],
+                "bridge_concepts": record.get("bridge_concepts", []),
+            }
+        )
 
     for stats in edge_stats.values():
         stats["n_supporting_papers"] = len(stats["support_pmids"])
@@ -357,6 +545,8 @@ def aggregate_feature(feature_key: str, feature_meta: dict[str, Any], canonical_
         "n_kept_papers": len(kept),
         "feature_included": feature_included,
         "exclusion_reason": exclusion_reason,
+        "concepts": sorted(concept_index.values(), key=lambda item: item["id"]),
+        "claims": claims,
         "edge_statistics": list(edge_stats.values()),
     }
 
@@ -377,25 +567,33 @@ def process_feature(llm: LLMClient, dataset: str, outcome: dict[str, Any], featu
         feature_match_reason = str(response.get("feature_match_reason", ""))
         default_feature_to_concept = feature_meta["feature_to_concept_relation"]
 
-    canonical_feature = response.get("canonical_feature_concept") or {
-        "name": feature_meta["name"],
-        "type": feature_meta["concept_type"],
-    }
-    canonical_outcome = response.get("canonical_outcome_concept") or {
-        "name": outcome["name"],
-        "type": outcome["concept_type"],
-    }
+    canonical_feature = normalize_concept(
+        dataset,
+        response.get("canonical_feature_concept"),
+        fallback_name=feature_meta["name"],
+        fallback_type=feature_meta["concept_type"],
+        source=route,
+    )
+    canonical_outcome = normalize_concept(
+        dataset,
+        response.get("canonical_outcome_concept"),
+        fallback_name=outcome["name"],
+        fallback_type=outcome["concept_type"],
+        source=route,
+    )
     raw_records = response.get("paper_records", [])
     paper_records = [
-        normalize_paper_record(record, route, default_feature_to_concept)
+        normalize_paper_record(dataset, record, route, default_feature_to_concept)
         for record in raw_records
         if isinstance(record, dict)
     ]
     aggregate = aggregate_feature(
+        dataset,
         feature_key,
         feature_meta,
         canonical_feature,
         canonical_outcome,
+        outcome["name"],
         paper_records,
         feature_match_decision,
     )
@@ -432,6 +630,7 @@ def build_stage2_bundle(stage1: dict[str, Any], provider: str, model: str, stage
         "dataset": dataset,
         "provider": provider,
         "model": model,
+        "schema_version": "stage2_claim_graph_v1",
         "stage1_source": str(stage1_source),
         "outcome": outcome,
         "features": features,

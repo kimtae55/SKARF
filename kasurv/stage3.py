@@ -10,7 +10,9 @@ It is written as a reusable class so it can later back the package API:
 
 Current responsibility:
 - create Neo4j nodes and relationships from Stage 2 output;
-- persist per-feature inclusion flags and per-edge paper statistics;
+- persist both an evidence graph (Feature/Concept/Outcome/Paper/Claim) and a
+  collapsed scoring graph;
+- export visualizable graph artifacts; and
 - compute deterministic feature-level and group-level scores.
 """
 
@@ -115,6 +117,10 @@ class KnowledgeGraph:
         return f"dataset:{self.dataset}:concept:{slugify(concept_type)}:{slugify(concept_name)}"
 
     @staticmethod
+    def paper_node_id(pmid: str) -> str:
+        return f"paper:{slugify(pmid) if pmid else 'unknown'}"
+
+    @staticmethod
     def edge_weight(n_supporting: int, n_contradicting: int) -> float:
         return n_supporting / (n_supporting + n_contradicting + 1)
 
@@ -129,6 +135,8 @@ class KnowledgeGraph:
             "CREATE CONSTRAINT feature_id IF NOT EXISTS FOR (n:Feature) REQUIRE n.id IS UNIQUE",
             "CREATE CONSTRAINT concept_id IF NOT EXISTS FOR (n:Concept) REQUIRE n.id IS UNIQUE",
             "CREATE CONSTRAINT outcome_id IF NOT EXISTS FOR (n:Outcome) REQUIRE n.id IS UNIQUE",
+            "CREATE CONSTRAINT paper_id IF NOT EXISTS FOR (n:Paper) REQUIRE n.id IS UNIQUE",
+            "CREATE CONSTRAINT claim_id IF NOT EXISTS FOR (n:Claim) REQUIRE n.id IS UNIQUE",
         ]
         with self.driver.session(database=self.config.database) as session:
             for query in queries:
@@ -190,8 +198,8 @@ class KnowledgeGraph:
         canonical_outcome = aggregate["canonical_outcome_concept"]
 
         feature_id = self.feature_node_id(feature_key)
-        feature_concept_id = self.concept_node_id(canonical_feature["name"], canonical_feature["type"])
-        outcome_concept_id = self.concept_node_id(canonical_outcome["name"], canonical_outcome["type"])
+        feature_concept_id = canonical_feature.get("id") or self.concept_node_id(canonical_feature["name"], canonical_feature["type"])
+        outcome_concept_id = canonical_outcome.get("id") or self.concept_node_id(canonical_outcome["name"], canonical_outcome["type"])
 
         session.run(
             """
@@ -225,31 +233,11 @@ class KnowledgeGraph:
             feature_match_reason=feature_record["feature_match_reason"],
         )
 
-        session.run(
-            """
-            MERGE (c:Concept {id: $id})
-            SET c.dataset = $dataset,
-                c.name = $name,
-                c.concept_type = $concept_type
-            """,
-            id=feature_concept_id,
-            dataset=self.dataset,
-            name=canonical_feature["name"],
-            concept_type=canonical_feature["type"],
-        )
-
-        session.run(
-            """
-            MERGE (c:Concept {id: $id})
-            SET c.dataset = $dataset,
-                c.name = $name,
-                c.concept_type = $concept_type
-            """,
-            id=outcome_concept_id,
-            dataset=self.dataset,
-            name=canonical_outcome["name"],
-            concept_type=canonical_outcome["type"],
-        )
+        for concept in aggregate.get("concepts", []):
+            self._merge_concept(session, concept)
+        if not aggregate.get("concepts"):
+            self._merge_concept(session, canonical_feature)
+            self._merge_concept(session, canonical_outcome)
 
         session.run(
             """
@@ -273,8 +261,131 @@ class KnowledgeGraph:
             dataset=self.dataset,
         )
 
+        for claim in aggregate.get("claims", []):
+            self._merge_claim(session, claim)
+
         for edge in aggregate["edge_statistics"]:
             self._merge_edge(session, feature_key, edge, feature_concept_id, outcome_concept_id)
+
+    def _merge_concept(self, session, concept: dict[str, Any]) -> None:
+        session.run(
+            """
+            MERGE (c:Concept {id: $id})
+            SET c.dataset = $dataset,
+                c.name = $name,
+                c.concept_type = $concept_type,
+                c.source = $source
+            """,
+            id=concept.get("id") or self.concept_node_id(concept["name"], concept["type"]),
+            dataset=self.dataset,
+            name=concept["name"],
+            concept_type=concept["type"],
+            source=concept.get("source"),
+        )
+
+    def _merge_claim(self, session, claim: dict[str, Any]) -> None:
+        polarity_edge = {
+            "support": "SUPPORTS",
+            "contradict": "CONTRADICTS",
+            "unclear": "MENTIONS",
+        }.get(claim.get("polarity", "unclear"), "MENTIONS")
+
+        session.run(
+            """
+            MERGE (p:Paper {id: $paper_id})
+            SET p.dataset = $dataset,
+                p.pmid = $pmid,
+                p.title = $title
+            """,
+            paper_id=claim["paper_id"],
+            dataset=self.dataset,
+            pmid=claim.get("pmid"),
+            title=claim.get("title"),
+        )
+
+        session.run(
+            """
+            MERGE (q:Claim {id: $claim_id})
+            SET q.dataset = $dataset,
+                q.relation_type = $relation_type,
+                q.polarity = $polarity,
+                q.source = $source,
+                q.reason = $reason,
+                q.feature_key = $feature_key,
+                q.feature_to_concept_relation = $feature_to_concept_relation
+            """,
+            claim_id=claim["id"],
+            dataset=self.dataset,
+            relation_type=claim.get("relation_type"),
+            polarity=claim.get("polarity"),
+            source=claim.get("source"),
+            reason=claim.get("reason"),
+            feature_key=claim.get("feature_key"),
+            feature_to_concept_relation=claim.get("feature_to_concept_relation"),
+        )
+
+        session.run(
+            f"""
+            MATCH (p:Paper {{id: $paper_id}})
+            MATCH (q:Claim {{id: $claim_id}})
+            MERGE (p)-[:{polarity_edge} {{dataset: $dataset}}]->(q)
+            """,
+            paper_id=claim["paper_id"],
+            claim_id=claim["id"],
+            dataset=self.dataset,
+        )
+
+        session.run(
+            """
+            MATCH (q:Claim {id: $claim_id})
+            MATCH (f:Feature {id: $feature_id})
+            MERGE (q)-[:ABOUT_FEATURE {dataset: $dataset}]->(f)
+            """,
+            claim_id=claim["id"],
+            feature_id=claim["feature_id"],
+            dataset=self.dataset,
+        )
+        session.run(
+            """
+            MATCH (q:Claim {id: $claim_id})
+            MATCH (c:Concept {id: $concept_id})
+            MERGE (q)-[:ABOUT_FEATURE_CONCEPT {dataset: $dataset}]->(c)
+            """,
+            claim_id=claim["id"],
+            concept_id=claim["feature_concept_id"],
+            dataset=self.dataset,
+        )
+        session.run(
+            """
+            MATCH (q:Claim {id: $claim_id})
+            MATCH (c:Concept {id: $concept_id})
+            MERGE (q)-[:ABOUT_OUTCOME_CONCEPT {dataset: $dataset}]->(c)
+            """,
+            claim_id=claim["id"],
+            concept_id=claim["outcome_concept_id"],
+            dataset=self.dataset,
+        )
+        session.run(
+            """
+            MATCH (q:Claim {id: $claim_id})
+            MATCH (o:Outcome {id: $outcome_id})
+            MERGE (q)-[:ABOUT_OUTCOME {dataset: $dataset}]->(o)
+            """,
+            claim_id=claim["id"],
+            outcome_id=claim["outcome_id"],
+            dataset=self.dataset,
+        )
+        for bridge in claim.get("bridge_concepts", []):
+            session.run(
+                """
+                MATCH (q:Claim {id: $claim_id})
+                MATCH (c:Concept {id: $concept_id})
+                MERGE (q)-[:ABOUT_BRIDGE_CONCEPT {dataset: $dataset}]->(c)
+                """,
+                claim_id=claim["id"],
+                concept_id=bridge["id"],
+                dataset=self.dataset,
+            )
 
     def _merge_edge(self, session, feature_key: str, edge: dict[str, Any], feature_concept_id: str, outcome_concept_id: str) -> None:
         source = edge["source"]
@@ -285,14 +396,20 @@ class KnowledgeGraph:
         n_unclear = int(edge.get("n_unclear_papers", 0))
         weight = self.edge_weight(n_support, n_contradict)
 
-        if source.startswith("feature:"):
+        if source.startswith("dataset:") or source.startswith("paper:"):
+            source_id = source
+        elif source.startswith("feature:"):
             source_id = self.feature_node_id(feature_key)
         elif source.startswith("concept:"):
             source_id = feature_concept_id
+        elif source.startswith("outcome:"):
+            source_id = outcome_concept_id
         else:
             raise ValueError(f"Unexpected edge source: {source}")
 
-        if target.startswith("concept:"):
+        if target.startswith("dataset:") or target.startswith("paper:"):
+            target_id = target
+        elif target.startswith("concept:"):
             target_id = feature_concept_id
         elif target.startswith("outcome:"):
             target_id = outcome_concept_id
@@ -365,6 +482,83 @@ class KnowledgeGraph:
                     **props,
                 )
         return graph
+
+    def export_graph_json(self, path: Path) -> None:
+        graph = self._load_graph()
+        payload = {
+            "dataset": self.dataset,
+            "nodes": [
+                {
+                    "id": node_id,
+                    **{
+                        key: value
+                        for key, value in attrs.items()
+                    },
+                }
+                for node_id, attrs in graph.nodes(data=True)
+            ],
+            "edges": [
+                {
+                    "source": source,
+                    "target": target,
+                    **{
+                        key: value
+                        for key, value in attrs.items()
+                    },
+                }
+                for source, target, attrs in graph.edges(data=True)
+            ],
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+
+    def export_graphml(self, path: Path) -> None:
+        graph = self._load_graph()
+        export_graph = nx.DiGraph()
+        for node_id, attrs in graph.nodes(data=True):
+            export_graph.add_node(node_id, **self._sanitize_attrs(attrs))
+        for source, target, attrs in graph.edges(data=True):
+            export_graph.add_edge(source, target, **self._sanitize_attrs(attrs))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        nx.write_graphml(export_graph, path)
+
+    @staticmethod
+    def _sanitize_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
+        clean: dict[str, Any] = {}
+        for key, value in attrs.items():
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                clean[key] = value
+            else:
+                clean[key] = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        return clean
+
+    def write_visualization_bundle(self, output_dir: Path) -> dict[str, str]:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        json_path = output_dir / "kg_graph.json"
+        graphml_path = output_dir / "kg_graph.graphml"
+        cypher_path = output_dir / "kg_queries.cypher"
+        self.export_graph_json(json_path)
+        self.export_graphml(graphml_path)
+        cypher_path.write_text(
+            "\n".join(
+                [
+                    "// Evidence graph around claims and papers",
+                    "MATCH (p:Paper {dataset: \"" + self.dataset + "\"})-[r]->(q:Claim {dataset: \"" + self.dataset + "\"}) RETURN p, r, q LIMIT 50;",
+                    "",
+                    "// Feature to concept to outcome scoring paths",
+                    "MATCH p=(f:Feature {dataset: \"" + self.dataset + "\"})-[*1..4]->(o:Outcome {dataset: \"" + self.dataset + "\"}) RETURN p LIMIT 50;",
+                    "",
+                    "// Concept bridge neighborhoods",
+                    "MATCH p=(f:Feature {dataset: \"" + self.dataset + "\"})-[:RELATES_TO]->(:Concept)-[:RELATES_TO]->(:Concept)-[:RELATES_TO]->(:Concept) RETURN p LIMIT 50;",
+                ]
+            )
+            + "\n"
+        )
+        return {
+            "json": str(json_path),
+            "graphml": str(graphml_path),
+            "cypher": str(cypher_path),
+        }
 
     @staticmethod
     def _edge_score(graph, source: str, target: str) -> float:
@@ -603,6 +797,7 @@ def main() -> None:
     parser.add_argument("--password", default=os.environ.get("NEO4J_PASSWORD", "neo4j"))
     parser.add_argument("--database", default=os.environ.get("NEO4J_DATABASE", DEFAULT_DATABASE))
     parser.add_argument("--replace-dataset", action="store_true")
+    parser.add_argument("--export-dir", default=None)
     args = parser.parse_args()
 
     with KnowledgeGraph.from_stage2_file(
@@ -613,6 +808,9 @@ def main() -> None:
         database=args.database,
     ) as kg:
         kg.build(replace_dataset=args.replace_dataset)
+        if args.export_dir:
+            artifacts = kg.write_visualization_bundle(Path(args.export_dir))
+            print(json.dumps(artifacts, indent=2))
     print(f"Built Neo4j knowledge graph from {args.stage2}")
 
 

@@ -71,14 +71,14 @@ The current real-data test run uses the following ADNI subset from `data/ADNI/ad
 Current counts:
 
 - `32` original ADNI variables
-- `50` SNP variables
-- `82` total model features
+- `67` ADSP exact-locus SNP variables
+- `99` total model features
 
 ## What to run
 
 ### Step 1: build the knowledge graph
 
-This runs Stage 1, Stage 2, and Stage 3, writes Stage 1/2 JSON files, and stores the graph in Neo4j.
+This runs Stage 1, Stage 2, and Stage 3, writes Stage 1/2 JSON files, stores the graph in Neo4j, and exports visualizable graph artifacts.
 
 OpenAI example:
 
@@ -105,6 +105,11 @@ Inside that run directory you will get:
 - `stage1.json`
 - `stage2_<provider>.json`
 - `kg_manifest.json`
+- `graph/kg_graph.json`
+- `graph/kg_graph.graphml`
+- `graph/kg_queries.cypher`
+
+`stage2_<provider>.json` stores the structured canonical claims and evidence records. The actual KG is stored in Neo4j and also exported to the files under `graph/`.
 
 The command will print the manifest path.
 
@@ -120,10 +125,10 @@ This does not rebuild Stage 1 or Stage 2. It reconnects to Neo4j, computes Stage
 
 By default it fits:
 
-- adaptive lasso Cox
-- adaptive group-aware Cox
-- random survival forest
-- slanted random survival forest
+- `ka_adaptive_lasso_cox`
+- `ka_adaptive_group_lasso_cox`
+- `ka_random_survival_forest`
+- `ka_group_random_survival_forest`
 
 It writes back into the same run directory:
 
@@ -133,7 +138,7 @@ It writes back into the same run directory:
 ### Optional: run only selected survival models
 
 ```bash
-python examples/main.py run_models --manifest results/examples/adni_build_20260430_123456/kg_manifest.json --neo4j-password KasurvNeo4j2026! --models adaptive_lasso_cox,slanted_random_survival_forest
+python examples/main.py run_models --manifest results/examples/adni_build_20260430_123456/kg_manifest.json --neo4j-password KasurvNeo4j2026! --models ka_adaptive_lasso_cox,ka_random_survival_forest
 ```
 
 ## Benchmark baselines
@@ -142,28 +147,127 @@ A separate benchmark example is available at:
 
 - [examples/benchmark.py](/Users/taehyo/Local_Document/github_repos/KASurv/examples/benchmark.py)
 
-It benchmarks these four baselines on ADNI:
+It benchmarks these four baselines:
 
-- `llm_lasso`
-- `enriched_survival_forest`
-- `adaptive_lasso`
-- `survival_random_forest`
+- `llm_ac`
+- `llm_rsf`
+- `ac`
+- `rsf`
 
-### Run all benchmark models
+Supported benchmark datasets:
+
+- `ADNI`
+- `METABRIC`
+- `NKI70`
+
+### Local benchmark examples
+
+All four benchmark models on ADNI:
 
 ```bash
-python examples/benchmark.py --weights-json path/to/weights.json
+python examples/benchmark.py --dataset ADNI --models llm_ac,llm_rsf,ac,rsf --test-size 0.5 --seed 42
 ```
 
-### Run selected benchmark models
+All four benchmark models on METABRIC:
 
 ```bash
-python examples/benchmark.py --models llm_lasso,enriched_survival_forest --weights-json path/to/weights.json
+python examples/benchmark.py --dataset METABRIC --models llm_ac,llm_rsf,ac,rsf --test-size 0.5 --seed 42
 ```
 
-The benchmark writes results to:
+All four benchmark models on NKI70:
 
-- `results/examples/benchmark_<timestamp>/benchmark_results.json`
+```bash
+python examples/benchmark.py --dataset NKI70 --models llm_ac,llm_rsf,ac,rsf --test-size 0.5 --seed 42
+```
+
+ADNI, data-driven baselines only:
+
+```bash
+python examples/benchmark.py --dataset ADNI --models ac,rsf --test-size 0.5 --seed 42
+```
+
+METABRIC, data-driven baselines only:
+
+```bash
+python examples/benchmark.py --dataset METABRIC --models ac,rsf --test-size 0.5 --seed 42
+```
+
+NKI70, data-driven baselines only:
+
+```bash
+python examples/benchmark.py --dataset NKI70 --models ac,rsf --test-size 0.5 --seed 42
+```
+
+ADNI, LLM-guided baselines:
+
+```bash
+python examples/benchmark.py --dataset ADNI --models llm_ac,llm_rsf --test-size 0.5 --seed 42
+```
+
+The benchmark writes results to the fixed directory:
+
+- `results/examples/benchmark/benchmark_results.json`
+
+The saved JSON includes:
+
+- test-set `c_index`
+- test-set `integrated_brier_score`
+- ranked `feature_importance` for each fitted model
+
+### HPC benchmark submission
+
+The Slurm benchmark pipeline does two stages:
+
+1. `--tune-only` jobs tune Cox-family lambda values by test size using CV on the training split
+2. benchmark array jobs run the requested number of repetitions using the tuned lambdas
+
+Submit ADNI:
+
+```bash
+DATASET=ADNI bash slurm/submit_benchmarks.sh
+```
+
+Submit ADNI with all four models explicitly:
+
+```bash
+DATASET=ADNI MODELS=llm_ac,llm_rsf,ac,rsf bash slurm/submit_benchmarks.sh
+```
+
+Submit METABRIC with all four models explicitly:
+
+```bash
+DATASET=METABRIC MODELS=llm_ac,llm_rsf,ac,rsf bash slurm/submit_benchmarks.sh
+```
+
+Submit NKI70 with all four models explicitly:
+
+```bash
+DATASET=NKI70 MODELS=llm_ac,llm_rsf,ac,rsf bash slurm/submit_benchmarks.sh
+```
+
+Submit METABRIC:
+
+```bash
+DATASET=METABRIC bash slurm/submit_benchmarks.sh
+```
+
+Submit NKI70:
+
+```bash
+DATASET=NKI70 bash slurm/submit_benchmarks.sh
+```
+
+Submit data-driven baselines only:
+
+```bash
+DATASET=ADNI MODELS=ac,rsf bash slurm/submit_benchmarks.sh
+```
+
+Submit LLM-guided baselines with a custom weight file:
+
+```bash
+DATASET=ADNI MODELS=llm_ac,llm_rsf bash slurm/submit_benchmarks.sh
+```
 
 ## Package API
 

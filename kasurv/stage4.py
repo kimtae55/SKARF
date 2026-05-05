@@ -330,7 +330,7 @@ def fit_random_survival_forest(
     return RandomSurvivalForestModel(members, feature_names, importance)
 
 
-def fit_slanted_random_survival_forest(
+def fit_weighted_random_survival_forest(
     x_train: np.ndarray,
     time_train: np.ndarray,
     event_train: np.ndarray,
@@ -426,7 +426,7 @@ def fit_knowledge_random_survival_forest(
     min_samples_leaf: int = 5,
     random_state: int = 42,
 ) -> RandomSurvivalForestModel:
-    return fit_slanted_random_survival_forest(
+    return fit_weighted_random_survival_forest(
         x_train=x_train,
         time_train=time_train,
         event_train=event_train,
@@ -456,7 +456,7 @@ def fit_knowledge_group_random_survival_forest(
     min_samples_leaf: int = 5,
     random_state: int = 42,
 ) -> RandomSurvivalForestModel:
-    return fit_slanted_random_survival_forest(
+    return fit_weighted_random_survival_forest(
         x_train=x_train,
         time_train=time_train,
         event_train=event_train,
@@ -470,3 +470,7 @@ def fit_knowledge_group_random_survival_forest(
         min_samples_leaf=min_samples_leaf,
         random_state=random_state,
     )
+
+
+# Backward-compatibility alias for older code paths.
+fit_slanted_random_survival_forest = fit_weighted_random_survival_forest

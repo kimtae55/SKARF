@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Build ADNI baseline survival dataset with added GWAS predictors.
+"""Build ADNI baseline survival dataset with appended GWAS predictors.
 
 Inputs:
 - data/ADNI/ADNIMERGE.csv
-- data/ADNI/ADNI_gwas_matrix.tsv
+- data/ADNI/ADNI_gwas_matrix_adsp_top76.csv
 
 Output:
 - data/ADNI/adni_baseline.csv
@@ -16,15 +16,21 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from missforest import MissForest
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.impute import SimpleImputer
+
+try:
+    from missforest import MissForest
+except ImportError:  # pragma: no cover
+    MissForest = None
 
 
 DATA_DIR = Path(__file__).resolve().parent / "ADNI"
 ADNIMERGE_CSV = DATA_DIR / "ADNIMERGE.csv"
-GWAS_TSV = DATA_DIR / "ADNI_gwas_matrix.tsv"
+GWAS_CSV = DATA_DIR / "ADNI_gwas_matrix_adsp_top76.csv"
 OUTPUT_CSV = DATA_DIR / "adni_baseline.csv"
 OUTPUT_IMPUTED_CSV = DATA_DIR / "adni_baseline_imputed.csv"
+OUTPUT_MISSINGNESS_CSV = DATA_DIR / "adni_baseline_missingness.csv"
 DEFAULT_MAX_MISSING_FRAC = 0.40
 BASELINE_CATEGORICAL_COLUMNS = ["PTGENDER", "PTETHCAT", "PTRACCAT", "PTMARRY"]
 
@@ -90,6 +96,7 @@ VALUE_REPLACEMENTS = {
 }
 
 NON_FEATURE_COLUMNS = {"PTID", "duration", "event"}
+PLINK_METADATA_COLUMNS = {"FID", "IID", "PAT", "MAT", "SEX", "PHENOTYPE", "PTID_like"}
 
 
 def normalize_ptid_from_adnimerge(series: pd.Series) -> pd.Series:
@@ -108,7 +115,12 @@ def normalize_ptid_from_iid(series: pd.Series) -> pd.Series:
 
 
 def load_gwas_table(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path, sep="\t")
+    read_kwargs = {"low_memory": False}
+    if path.suffix.lower() == ".tsv":
+        df = pd.read_csv(path, sep="\t", **read_kwargs)
+    else:
+        df = pd.read_csv(path, **read_kwargs)
+
     if "PTID_like" in df.columns:
         out = df.copy()
         out["PTID_like"] = normalize_ptid_from_adnimerge(out["PTID_like"])
@@ -117,8 +129,26 @@ def load_gwas_table(path: Path) -> pd.DataFrame:
         out["PTID_like"] = normalize_ptid_from_iid(out["IID"])
     else:
         raise ValueError(f"GWAS file is missing PTID_like/IID column: {path}")
+
+    snp_cols = [col for col in out.columns if str(col).startswith("chr")]
+    keep_cols = ["PTID_like"] + snp_cols
+    out = out.loc[:, keep_cols].copy()
     out = out.drop_duplicates("PTID_like").copy()
     return out
+
+
+def save_missingness_report(df: pd.DataFrame, output_path: Path) -> None:
+    missing = pd.DataFrame(
+        {
+            "feature": df.columns,
+            "n_rows": len(df),
+            "n_non_missing": df.notna().sum(axis=0).astype(int).to_numpy(),
+            "n_missing": df.isna().sum(axis=0).astype(int).to_numpy(),
+            "missing_fraction": df.isna().mean(axis=0).astype(float).to_numpy(),
+        }
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    missing.to_csv(output_path, index=False)
 
 
 def build_survival_baseline(df: pd.DataFrame) -> pd.DataFrame:
@@ -196,6 +226,18 @@ def coerce_feature_dtypes(df: pd.DataFrame) -> pd.DataFrame:
 def impute_with_missforest(df: pd.DataFrame, max_iter: int, verbose: int) -> pd.DataFrame:
     feature_df = df.drop(columns=["PTID", "duration", "event"]).copy()
     categorical_original = [col for col in feature_df.columns if feature_df[col].dtype == object]
+    numeric_original = [col for col in feature_df.columns if col not in categorical_original]
+
+    if MissForest is None:
+        out_features = feature_df.copy()
+        if numeric_original:
+            num_imputer = SimpleImputer(strategy="median")
+            out_features.loc[:, numeric_original] = num_imputer.fit_transform(out_features[numeric_original])
+        if categorical_original:
+            cat_imputer = SimpleImputer(strategy="most_frequent")
+            out_features.loc[:, categorical_original] = cat_imputer.fit_transform(out_features[categorical_original])
+        return pd.concat([df.loc[:, ["PTID", "duration", "event"]], out_features], axis=1)
+
     category_levels: dict[str, list[str]] = {}
     for col in categorical_original:
         levels = sorted(feature_df[col].dropna().astype(str).unique().tolist())
@@ -238,18 +280,20 @@ def impute_with_missforest(df: pd.DataFrame, max_iter: int, verbose: int) -> pd.
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build ADNI baseline survival CSV with GWAS predictors.")
     parser.add_argument("--adnimerge-csv", type=str, default=str(ADNIMERGE_CSV))
-    parser.add_argument("--gwas-tsv", type=str, default=str(GWAS_TSV))
+    parser.add_argument("--gwas-csv", type=str, default=str(GWAS_CSV))
     parser.add_argument("--output-csv", type=str, default=str(OUTPUT_CSV))
     parser.add_argument("--output-imputed-csv", type=str, default=str(OUTPUT_IMPUTED_CSV))
+    parser.add_argument("--output-missingness-csv", type=str, default=str(OUTPUT_MISSINGNESS_CSV))
     parser.add_argument("--max-missing-frac", type=float, default=DEFAULT_MAX_MISSING_FRAC)
     parser.add_argument("--missforest-max-iter", type=int, default=5)
     parser.add_argument("--missforest-verbose", type=int, default=1)
     args = parser.parse_args()
 
     adnimerge_path = Path(args.adnimerge_csv).expanduser().resolve()
-    gwas_path = Path(args.gwas_tsv).expanduser().resolve()
+    gwas_path = Path(args.gwas_csv).expanduser().resolve()
     output_path = Path(args.output_csv).expanduser().resolve()
     output_imputed_path = Path(args.output_imputed_csv).expanduser().resolve()
+    output_missingness_path = Path(args.output_missingness_csv).expanduser().resolve()
 
     adnimerge_df = pd.read_csv(adnimerge_path, low_memory=False)
     print(f"{adnimerge_path.name}: rows={adnimerge_df.shape[0]}, cols={adnimerge_df.shape[1]}")
@@ -268,7 +312,7 @@ def main() -> None:
     merged = merged.drop(columns=["PTID_like"]).copy()
 
     clinical_cols = ["PTID"] + list(BASELINE_FEATURES)
-    snp_cols = [col for col in merged.columns if col not in clinical_cols]
+    snp_cols = [col for col in merged.columns if col not in clinical_cols and col not in PLINK_METADATA_COLUMNS]
     merged = merged.loc[:, clinical_cols + snp_cols].copy()
     merged = coerce_feature_dtypes(merged)
 
@@ -300,8 +344,11 @@ def main() -> None:
     print(f"final_predictors={merged.shape[1] - 3}")
     print(f"missing_values_before_imputation={missing_before}")
     print(f"missing_values_after_imputation={missing_after}")
+
+    save_missingness_report(imputed, output_missingness_path)
     print(f"saved={output_path}")
     print(f"saved_imputed={output_imputed_path}")
+    print(f"saved_missingness={output_missingness_path}")
 
 
 if __name__ == "__main__":

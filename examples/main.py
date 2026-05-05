@@ -108,6 +108,8 @@ def build_kg(args: argparse.Namespace) -> None:
         neo4j_database=args.neo4j_database,
         replace_dataset=not args.keep_existing_dataset,
     )
+    graph_dir = run_dir / "graph"
+    graph_artifacts = kg.write_visualization_bundle(graph_dir)
     kg.close()
 
     manifest = {
@@ -119,6 +121,7 @@ def build_kg(args: argparse.Namespace) -> None:
         "run_dir": str(run_dir.resolve()),
         "stage1_path": str(stage1_out.resolve()),
         "stage2_path": str(stage2_out.resolve()),
+        "graph_artifacts": graph_artifacts,
         "neo4j": {
             "uri": args.neo4j_uri,
             "username": args.neo4j_username,
@@ -130,6 +133,8 @@ def build_kg(args: argparse.Namespace) -> None:
     print(f"KG built and saved to Neo4j. Manifest: {manifest_path}")
     print(f"Stage 1 JSON: {stage1_out}")
     print(f"Stage 2 JSON: {stage2_out}")
+    print(f"Graph JSON: {graph_artifacts['json']}")
+    print(f"Graph GraphML: {graph_artifacts['graphml']}")
 
 
 def run_models(args: argparse.Namespace) -> None:

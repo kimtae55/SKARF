@@ -51,3 +51,82 @@ Do not include disclaimers about lacking full data; rely on general biomedical d
 
 The list of features is: Diam, N, ER, Grade, Age, TSPYL5, Contig63649_RC, DIAPH3, NUSAP1, AA555029_RC, ALDH4A1, QSCN6L1, FGF18, DIAPH3.1, Contig32125_RC, BBC3, DIAPH3.2, RP5.860F19.3, C16orf61, SCUBE2, EXT1, FLT1, GNAZ, OXCT1, MMP9, RUNDC1, Contig35251_RC, ECT2, GMPS, KNTC2, WISP1, CDC42BPA, SERF1A, AYTL2, GSTM3, GPR180, RAB6B, ZNF533, RTN4RL1, UCHL5, PECI, MTDH, Contig40831_RC, TGFB3, MELK, COL4A2, DTL, STK32B, DCK, FBXO31, GPR126, SLC2A3, PECI.1, ORC6L, RFC4, CDCA7, LOC643008, MS4A7, MCM6, AP2B1, C9orf30, IGFBP5, HRASLS, PITRM1, IGFBP5.1, NMU, PALM2.AKAP2, LGP2, PRC1, Contig20217_RC, CENPA, EGLN1, NM_004702, ESM1, C20orf46.
 
+
+## SUPPORT
+
+We have structured biomedical data derived from demographic, disease-category, comorbidity, treatment, physiological, laboratory, and functional-status measurements from the SUPPORT cohort of seriously ill hospitalized adults. The dataset includes 9105 samples and 42 features. We wish to build a statistical (Lasso) model that predicts time to all-cause death using baseline clinical measurements from hospitalized adults with serious illness.
+
+**Task**: Provide penalty factors for each of the features provided. These penalty factors should be real numbers between 0 and 1 (inclusive), where:
+- 0 indicates a feature strongly associated with all-cause survival and therefore should be penalized the least.
+- 1 indicates a feature with minimal relevance to all-cause survival and therefore should be penalized the most.
+Base these penalty factors on general critical-care and serious-illness prognosis relevance, known associations, and pathways in the clinical survival literature related to all-cause death in hospitalized adults. Do not state that it is impossible to determine exact factors without further data; instead, provide your best estimate from domain knowledge about each feature's importance in predicting survival. The penalty factors must be listed in the exact same order as the order of features provided above.
+
+**Instructions**:
+1. You will receive a list of features.
+2. For each feature, produce a real-valued penalty factor from 0 to 1.
+
+Do not include disclaimers about lacking full data; rely on general biomedical and clinical domain knowledge and prognosis relevance.
+
+Interpret the abbreviations using the following clinical meanings when assigning penalty factors:
+- `scoma`: SUPPORT day 3 coma score
+- `sps`: SUPPORT physiology score on day 3
+- `aps`: APACHE III day 3 physiology score
+- `surv2m`, `surv6m`: SUPPORT model-predicted 2-month and 6-month survival estimates
+- `prg2m`, `prg6m`: physician-estimated 2-month and 6-month survival
+- `meanbp`: mean arterial blood pressure
+- `wblc`: white blood cell count
+- `hrt`: heart rate
+- `resp`: respiration rate
+- `pafi`: PaO2/FiO2 ratio
+- `alb`: serum albumin
+- `bili`: bilirubin
+- `crea`: serum creatinine
+- `sod`: serum sodium concentration
+- `ph`: arterial blood pH
+- `bun`: blood urea nitrogen
+- `adlp`, `adls`, `adlsc`: patient/surrogate/calibrated activities-of-daily-living scores
+- `dnr`, `dnrday`: do-not-resuscitate status and day of DNR order
+
+The list of features is: age, sex, dzgroup, dzclass, num.co, edu, income, scoma, charges, totcst, totmcst, avtisst, race, sps, aps, surv2m, surv6m, hday, diabetes, dementia, ca, prg2m, prg6m, dnr, dnrday, meanbp, wblc, hrt, resp, temp, pafi, alb, bili, crea, sod, ph, glucose, bun, urine, adlp, adls, adlsc.
+
+
+## RHC
+
+We have structured biomedical data derived from demographic, diagnosis-group, comorbidity, treatment-assignment, physiological, laboratory, and functional-status measurements from the Right Heart Catheterization (RHC) cohort of critically ill hospitalized adults. The dataset includes 5735 samples and 53 features. We wish to build a statistical (Lasso) model that predicts time to all-cause death using baseline clinical measurements from the RHC cohort.
+
+**Task**: Provide penalty factors for each of the features provided. These penalty factors should be real numbers between 0 and 1 (inclusive), where:
+- 0 indicates a feature strongly associated with all-cause survival and therefore should be penalized the least.
+- 1 indicates a feature with minimal relevance to all-cause survival and therefore should be penalized the most.
+Base these penalty factors on general critical-care and serious-illness prognosis relevance, known associations, and pathways in the clinical survival literature related to all-cause death in critically ill hospitalized adults. Do not state that it is impossible to determine exact factors without further data; instead, provide your best estimate from domain knowledge about each feature's importance in predicting survival. The penalty factors must be listed in the exact same order as the order of features provided above.
+
+**Instructions**:
+1. You will receive a list of features.
+2. For each feature, produce a real-valued penalty factor from 0 to 1.
+
+Do not include disclaimers about lacking full data; rely on general biomedical and clinical domain knowledge and prognosis relevance.
+
+Interpret the abbreviations using the following clinical meanings when assigning penalty factors:
+- `num_adld3p`: day 3 activities-of-daily-living score / functional status
+- `num_surv2md1`: model-predicted 2-month survival estimate near day 1
+- `num_aps1`: APACHE / acute physiology score near day 1
+- `num_scoma1`: coma score near day 1
+- `num_meanbp1`: mean arterial blood pressure
+- `num_wblc1`: white blood cell count
+- `num_hrt1`: heart rate
+- `num_resp1`: respiration rate
+- `num_pafi1`: PaO2/FiO2 ratio
+- `num_alb1`: serum albumin
+- `num_hema1`: hematocrit
+- `num_bili1`: bilirubin
+- `num_crea1`: serum creatinine
+- `num_sod1`: serum sodium concentration
+- `num_pot1`: serum potassium concentration
+- `num_paco21`: arterial PaCO2
+- `num_ph1`: arterial blood pH
+- `num_wtkilo1`: body weight in kilograms
+- `num_urin1`: urine output
+- `fac_cat1`, `fac_cat2`: serious-illness diagnosis categories
+- `fac_dnr1`: do-not-resuscitate status
+- `fac_swang1`: right-heart-catheterization treatment assignment
+
+The list of features is: num_age, num_edu, num_adld3p, num_surv2md1, num_aps1, num_scoma1, num_meanbp1, num_wblc1, num_hrt1, num_resp1, num_temp1, num_pafi1, num_alb1, num_hema1, num_bili1, num_crea1, num_sod1, num_pot1, num_paco21, num_ph1, num_wtkilo1, num_urin1, fac_amihx, fac_ca, fac_card, fac_cardiohx, fac_cat1, fac_cat2, fac_chfhx, fac_chrpulhx, fac_dementhx, fac_dnr1, fac_gastr, fac_gibledhx, fac_hema, fac_immunhx, fac_income, fac_liverhx, fac_malighx, fac_meta, fac_neuro, fac_ninsclas, fac_ortho, fac_psychhx, fac_race, fac_renal, fac_renalhx, fac_resp, fac_seps, fac_sex, fac_swang1, fac_transhx, fac_trauma.

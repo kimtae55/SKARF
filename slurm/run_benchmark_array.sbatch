@@ -44,14 +44,14 @@ LLM_AC_LAM=$(python - <<PY
 import json
 from pathlib import Path
 payload = json.loads(Path(r'''${TUNE_JSON}''').read_text())
-print(payload.get('tuned_lambdas', {}).get('llm_ac', {}).get('best_lambda', ${COX_LAM}))
+print((payload.get('tuned_models') or payload.get('tuned_lambdas') or {}).get('llm_ac', {}).get('best_lambda', ${COX_LAM}))
 PY
 )
 AC_LAM=$(python - <<PY
 import json
 from pathlib import Path
 payload = json.loads(Path(r'''${TUNE_JSON}''').read_text())
-print(payload.get('tuned_lambdas', {}).get('ac', {}).get('best_lambda', ${COX_LAM}))
+print((payload.get('tuned_models') or payload.get('tuned_lambdas') or {}).get('ac', {}).get('best_lambda', ${COX_LAM}))
 PY
 )
 

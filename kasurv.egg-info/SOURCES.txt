@@ -2,11 +2,16 @@ LICENSE
 README.md
 pyproject.toml
 kasurv/__init__.py
+kasurv/adni_subset.py
 kasurv/api.py
+kasurv/dataset_registry.py
+kasurv/metabric_subset.py
+kasurv/nki70_subset.py
 kasurv/stage1.py
 kasurv/stage2.py
 kasurv/stage3.py
 kasurv/stage4.py
+kasurv/verification.py
 kasurv.egg-info/PKG-INFO
 kasurv.egg-info/SOURCES.txt
 kasurv.egg-info/dependency_links.txt

@@ -1,0 +1,399 @@
+from __future__ import annotations
+
+import json
+import re
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+DATA_ROOT = Path("data")
+SUPPORTED_DATASETS = ["ADNI", "METABRIC", "NKI70", "TCGA", "SUPPORT", "RHC"]
+
+
+def _slugify(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(value).lower()).strip("_")
+
+
+def _concept_id(dataset: str, name: str, concept_type: str) -> str:
+    return f"dataset:{dataset}:concept:{_slugify(concept_type)}:{_slugify(name)}"
+
+
+def _default_aliases(feature_key: str, name: str, extra: list[str] | None = None) -> list[str]:
+    values = [feature_key, name]
+    if extra:
+        values.extend(extra)
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in values:
+        if not item:
+            continue
+        key = str(item).strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(str(item))
+    return out
+
+
+def _config_path(dataset: str) -> Path:
+    dataset = str(dataset).upper()
+    return DATA_ROOT / dataset / "dataset_config.json"
+
+
+@lru_cache(maxsize=None)
+def _load_config(dataset: str) -> dict[str, Any]:
+    path = _config_path(dataset)
+    if not path.exists():
+        raise FileNotFoundError(f"Missing dataset config: {path}")
+    payload = json.loads(path.read_text())
+    payload["dataset"] = str(payload.get("dataset") or dataset).upper()
+    return payload
+
+
+def dataset_names() -> list[str]:
+    return list(SUPPORTED_DATASETS)
+
+
+def default_data_path(dataset: str) -> Path:
+    cfg = _load_config(dataset)
+    return Path(cfg["default_csv"])
+
+
+def _read_columns(csv_path: str | Path) -> list[str]:
+    return pd.read_csv(csv_path, nrows=1, low_memory=False).columns.tolist()
+
+
+def _feature_columns_from_config(cfg: dict[str, Any], csv_path: str | Path) -> list[str]:
+    non_feature = set(cfg.get("non_feature_columns", []))
+    cols = _read_columns(csv_path)
+    return [col for col in cols if col not in non_feature]
+
+
+def model_feature_columns(dataset: str, csv_path: str | Path | None = None) -> list[str]:
+    cfg = _load_config(dataset)
+    path = csv_path or default_data_path(dataset)
+    return _feature_columns_from_config(cfg, path)
+
+
+def _adni_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    curated = cfg.get("curated_feature_specs", {})
+    if column in curated:
+        spec = curated[column]
+        aliases = _default_aliases(column, spec["name"], spec.get("aliases"))
+        return {
+            "name": spec["name"],
+            "definition": spec["definition"],
+            "concept_type": spec["concept_type"],
+            "feature_to_concept_relation": spec["feature_to_concept_relation"],
+            "stage1_name": spec["name"],
+            "stage1_concept": spec.get("concept"),
+            "aliases": aliases,
+        }
+    snp_rule = cfg.get("dynamic_rules", {}).get("snp_columns", {})
+    if column.startswith(str(snp_rule.get("prefix", "chr"))):
+        return {
+            "name": column,
+            "definition": str(snp_rule["definition_template"]).format(column=column, name=column),
+            "concept_type": snp_rule["concept_type"],
+            "feature_to_concept_relation": snp_rule["feature_to_concept_relation"],
+            "stage1_name": column,
+            "stage1_concept": snp_rule.get("concept"),
+            "aliases": _default_aliases(column, column, [column]),
+        }
+    raise KeyError(f"No ADNI feature specification for column: {column}")
+
+
+def _humanize_column(column: str) -> str:
+    text = column.replace("_mut", " mutation")
+    text = text.replace("_", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _looks_like_gene_symbol(value: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9.\-]+", value)) and not any(ch.isspace() for ch in value)
+
+
+def _metabric_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    curated = cfg.get("curated_feature_specs", {})
+    if column in curated:
+        spec = curated[column]
+        return {
+            "name": spec["name"],
+            "definition": spec["definition"],
+            "concept_type": spec["concept_type"],
+            "feature_to_concept_relation": spec["feature_to_concept_relation"],
+            "stage1_name": spec["name"],
+            "stage1_concept": None,
+            "aliases": _default_aliases(column, spec["name"], spec.get("aliases")),
+        }
+    rules = cfg.get("dynamic_rules", {})
+    mutation_suffix = str(rules.get("mutation_suffix", "_mut"))
+    if column.endswith(mutation_suffix):
+        token = column[: -len(mutation_suffix)].upper()
+        name = f"{token} mutation"
+        rule = rules["mutation"]
+        return {
+            "name": name,
+            "definition": str(rule["definition_template"]).format(name=token, column=column),
+            "concept_type": rule["concept_type"],
+            "feature_to_concept_relation": rule["feature_to_concept_relation"],
+            "stage1_name": token,
+            "stage1_concept": "gene",
+            "aliases": _default_aliases(
+                column,
+                name,
+                [
+                    token,
+                    f"{token} mutated",
+                    f"{token} mutation",
+                ],
+            ),
+        }
+    token = column.upper() if _looks_like_gene_symbol(column) else _humanize_column(column)
+    name = f"{token} expression"
+    rule = rules["default_expression"]
+    return {
+        "name": name,
+        "definition": str(rule["definition_template"]).format(name=token, column=column),
+        "concept_type": rule["concept_type"],
+        "feature_to_concept_relation": rule["feature_to_concept_relation"],
+        "stage1_name": token,
+        "stage1_concept": "gene" if _looks_like_gene_symbol(column) else None,
+        "aliases": _default_aliases(
+            column,
+            name,
+            [
+                token,
+                f"{token} expression",
+            ],
+        ),
+    }
+
+
+def _looks_like_probe_identifier(value: str, cfg: dict[str, Any]) -> bool:
+    rules = cfg.get("dynamic_rules", {})
+    value_upper = str(value).upper()
+    for prefix in rules.get("probe_prefixes", []):
+        if value_upper.startswith(str(prefix).upper()):
+            return True
+    for pattern in rules.get("probe_regexes", []):
+        if re.fullmatch(pattern, value_upper):
+            return True
+    return False
+
+
+def _normalize_nki70_label(column: str, cfg: dict[str, Any]) -> tuple[str, str, str, list[str], str | None]:
+    if _looks_like_probe_identifier(column, cfg):
+        label = column.upper()
+        probe_aliases = [label]
+        if label.endswith("_RC"):
+            probe_aliases.append(label[: -len("_RC")])
+        probe_aliases.append(f"{label} transcript")
+        return label, f"transcript probe {label}", "transcript_probe", probe_aliases, None
+    label = column.replace(".AKAP2", "-AKAP2").replace(".1", "").upper()
+    gene_aliases = [label, f"{label} expression"]
+    if "ORF" in label:
+        gene_aliases.append(label.replace("ORF", " orf "))
+    return label, f"{label} expression", "gene_expression", gene_aliases, "gene"
+
+
+def _nki70_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    curated = cfg.get("curated_feature_specs", {})
+    if column in curated:
+        spec = curated[column]
+        return {
+            "name": spec["name"],
+            "definition": spec["definition"],
+            "concept_type": spec["concept_type"],
+            "feature_to_concept_relation": spec["feature_to_concept_relation"],
+            "stage1_name": spec["name"],
+            "stage1_concept": None,
+            "aliases": _default_aliases(column, spec["name"], spec.get("aliases")),
+            "nki70_kind": "curated_clinical",
+        }
+    token, name, concept_type, extra_aliases, stage1_concept = _normalize_nki70_label(column, cfg)
+    rule = cfg.get("dynamic_rules", {})[concept_type]
+    return {
+        "name": name,
+        "definition": str(rule["definition_template"]).format(name=name, column=column),
+        "concept_type": rule["concept_type"],
+        "feature_to_concept_relation": rule["feature_to_concept_relation"],
+        "stage1_name": token,
+        "stage1_concept": stage1_concept,
+        "aliases": _default_aliases(column, name, extra_aliases),
+        "nki70_kind": "probe_like" if concept_type == "transcript_probe" else "gene_expression",
+    }
+
+
+def _normalize_tcga_mirna_label(column: str) -> tuple[str, str, list[str]]:
+    raw = str(column)
+    name = raw
+    if raw.lower().startswith("hsa-mir-"):
+        name = "miR-" + raw[len("hsa-mir-") :]
+    elif raw.lower().startswith("hsa-let-"):
+        name = "let-" + raw[len("hsa-let-") :]
+    aliases = [raw, raw.replace("hsa-", ""), name, f"{name} expression"]
+    return raw, f"{name} expression", aliases
+
+
+def _tcga_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    curated = cfg.get("curated_feature_specs", {})
+    if column in curated:
+        spec = curated[column]
+        return {
+            "name": spec["name"],
+            "definition": spec["definition"],
+            "concept_type": spec["concept_type"],
+            "feature_to_concept_relation": spec["feature_to_concept_relation"],
+            "stage1_name": spec["name"],
+            "stage1_concept": spec.get("concept"),
+            "aliases": _default_aliases(column, spec["name"], spec.get("aliases")),
+        }
+    raw, name, extra_aliases = _normalize_tcga_mirna_label(column)
+    rule = cfg.get("dynamic_rules", {})["mirna_expression"]
+    return {
+        "name": name,
+        "definition": str(rule["definition_template"]).format(name=name, column=column),
+        "concept_type": rule["concept_type"],
+        "feature_to_concept_relation": rule["feature_to_concept_relation"],
+        "stage1_name": raw,
+        "stage1_concept": "microRNA",
+        "aliases": _default_aliases(column, name, extra_aliases),
+    }
+
+
+def _support_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    curated = cfg.get("curated_feature_specs", {})
+    if column not in curated:
+        raise KeyError(f"No SUPPORT feature specification for column: {column}")
+    spec = curated[column]
+    return {
+        "name": spec["name"],
+        "definition": spec["definition"],
+        "concept_type": spec["concept_type"],
+        "feature_to_concept_relation": spec["feature_to_concept_relation"],
+        "stage1_name": spec["name"],
+        "stage1_concept": spec.get("concept"),
+        "aliases": _default_aliases(column, spec["name"], spec.get("aliases")),
+        "knowledge_augment": bool(spec.get("knowledge_augment", True)),
+    }
+
+
+def _rhc_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    curated = cfg.get("curated_feature_specs", {})
+    if column not in curated:
+        raise KeyError(f"No RHC feature specification for column: {column}")
+    spec = curated[column]
+    return {
+        "name": spec["name"],
+        "definition": spec["definition"],
+        "concept_type": spec["concept_type"],
+        "feature_to_concept_relation": spec["feature_to_concept_relation"],
+        "stage1_name": spec["name"],
+        "stage1_concept": spec.get("concept"),
+        "aliases": _default_aliases(column, spec["name"], spec.get("aliases")),
+        "knowledge_augment": bool(spec.get("knowledge_augment", True)),
+    }
+
+
+def _feature_spec(dataset: str, column: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    dataset = str(dataset).upper()
+    if dataset == "ADNI":
+        return _adni_feature_spec(column, cfg)
+    if dataset == "METABRIC":
+        return _metabric_feature_spec(column, cfg)
+    if dataset == "NKI70":
+        return _nki70_feature_spec(column, cfg)
+    if dataset == "TCGA":
+        return _tcga_feature_spec(column, cfg)
+    if dataset == "SUPPORT":
+        return _support_feature_spec(column, cfg)
+    if dataset == "RHC":
+        return _rhc_feature_spec(column, cfg)
+    raise ValueError(f"Unsupported dataset: {dataset}")
+
+
+def stage1_dataset(dataset: str, csv_path: str | Path | None = None) -> dict:
+    dataset = str(dataset).upper()
+    cfg = _load_config(dataset)
+    path = csv_path or default_data_path(dataset)
+    features: dict[str, dict[str, Any]] = {}
+    for col in _feature_columns_from_config(cfg, path):
+        if col not in model_feature_columns(dataset, path):
+            continue
+        spec = _feature_spec(dataset, col, cfg)
+        if not bool(spec.get("knowledge_augment", True)):
+            continue
+        features[col] = {
+            "name": spec["stage1_name"],
+            "concept": spec["stage1_concept"],
+            "definition": spec["definition"],
+            "aliases": list(spec["aliases"]),
+            "debug_kind": spec.get("nki70_kind"),
+            "display_name": spec.get("name"),
+        }
+    outcome = cfg["outcome"]
+    return {
+        "outcome": {
+            "name": outcome["name"],
+            "concept": outcome["concept"],
+            "definition": outcome.get("definition"),
+            "aliases": list(outcome.get("aliases", [])),
+        },
+        "features": features,
+    }
+
+
+def stage2_definitions(dataset: str, csv_path: str | Path | None = None) -> dict:
+    dataset = str(dataset).upper()
+    cfg = _load_config(dataset)
+    path = csv_path or default_data_path(dataset)
+    features: dict[str, dict[str, Any]] = {}
+    outcome = cfg["outcome"]
+    outcome_id = _concept_id(dataset, outcome["name"], outcome["concept_type"])
+    concept_bank: list[dict[str, Any]] = [
+        {
+            "id": outcome_id,
+            "name": outcome["name"],
+            "type": outcome["concept_type"],
+            "aliases": list(outcome.get("aliases", [])),
+        }
+    ]
+    selected_columns = set(model_feature_columns(dataset, path))
+    for col in _feature_columns_from_config(cfg, path):
+        if col not in selected_columns:
+            continue
+        spec = _feature_spec(dataset, col, cfg)
+        if not bool(spec.get("knowledge_augment", True)):
+            continue
+        concept_id = _concept_id(dataset, spec["name"], spec["concept_type"])
+        features[col] = {
+            "name": spec["name"],
+            "definition": spec["definition"],
+            "concept_type": spec["concept_type"],
+            "feature_to_concept_relation": spec["feature_to_concept_relation"],
+            "canonical_concept_id": concept_id,
+            "aliases": spec["aliases"],
+            "debug_kind": spec.get("nki70_kind"),
+        }
+        concept_bank.append(
+            {
+                "id": concept_id,
+                "name": spec["name"],
+                "type": spec["concept_type"],
+                "aliases": spec["aliases"],
+            }
+        )
+    return {
+        "outcome": {
+            "name": outcome["name"],
+            "definition": outcome["definition"],
+            "concept_type": outcome["concept_type"],
+            "canonical_concept_id": outcome_id,
+            "aliases": list(outcome.get("aliases", [])),
+        },
+        "features": features,
+        "concept_bank": concept_bank,
+    }

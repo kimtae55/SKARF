@@ -1,30 +1,62 @@
 # KASurv
 
-Knowledge-augmented survival modeling for structured data.
+Knowledge-augmented survival modeling for structured biomedical datasets.
 
-## Current pipeline
+Supported datasets:
+- `ADNI`
+- `METABRIC`
+- `NKI70`
+- `SUPPORT`
+- `RHC`
 
-The current implementation has four stages.
+Current feature counts:
+- `ADNI`: `99`
+- `METABRIC`: `77`
+- `NKI70`: `75`
+- `SUPPORT`: `42`
+- `RHC`: `53`
 
-1. Stage 1 retrieves external evidence from PubTator3, with PubMed fallback when PubTator3 does not return a useful entity or relation signal.
-2. Stage 2 uses an LLM to validate PubTator3 mappings or canonicalize PubMed fallback evidence into deterministic relation records.
-3. Stage 3 builds a Neo4j knowledge graph and computes deterministic feature-level or group-level scores.
-4. Stage 4 fits survival learners using the Stage 3 scores.
+METABRIC default files now use an explicit reduced feature set:
+- all curated clinical variables
+- plus `50` randomly sampled mRNA expression variables
 
-Only Stage 2 uses an LLM. Stages 1, 3, and 4 are deterministic once the evidence records are fixed.
+Files:
+- `data/METABRIC/metabric_baseline_imputed_reduced.csv`
+- `data/METABRIC/direct_weights_from_llm_reduced.json`
+- `data/METABRIC/metabric_reduced_feature_set.json`
+
+SUPPORT files:
+- `data/SUPPORT/support2_original.csv`
+- `data/SUPPORT/support_baseline_imputed.csv`
+- `data/SUPPORT/direct_weights_from_llm.json`
+- `data/SUPPORT/dataset_config.json`
+
+RHC files:
+- `data/RHC/rhc_survset_raw.csv`
+- `data/RHC/rhc_baseline_imputed.csv`
+- `data/RHC/direct_weights_from_llm.json`
+- `data/RHC/dataset_config.json`
+
+## Pipeline
+
+1. `Stage 1`: retrieve literature evidence from PubTator3 with PubMed fallback
+2. `Stage 2`: canonicalize evidence with a fixed concept bank and constrained LLM output
+3. `Stage 3`: build the Neo4j knowledge graph and compute deterministic scores
+4. `Stage 4`: fit survival models
+5. `Evaluation`: inner-CV tuning plus replicated train/test evaluation
+
+Only `Stage 2` uses an LLM.
 
 ## Install
-
-From the repository root:
 
 ```bash
 cd /Users/taehyo/Local_Document/github_repos/KASurv
 pip install -e .
 ```
 
-## Required setup
+## Required environment
 
-### API keys
+### LLM
 
 OpenAI:
 
@@ -40,8 +72,6 @@ export ANTHROPIC_API_KEY='your_key_here'
 
 ### Neo4j
 
-Neo4j must be running locally.
-
 ```bash
 export NEO4J_URI='bolt://localhost:7687'
 export NEO4J_USERNAME='neo4j'
@@ -49,267 +79,357 @@ export NEO4J_PASSWORD='KasurvNeo4j2026!'
 export NEO4J_DATABASE='neo4j'
 ```
 
-You can test the local database with:
+## Quick start
+
+### 1. Build one KG
 
 ```bash
-cypher-shell -u neo4j -p KasurvNeo4j2026!
+python examples/main.py build_kg \
+  --dataset ADNI \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026!
 ```
 
-Then exit with:
+This writes:
+- `results/examples/eval/adni/stage1.json`
+- `results/examples/eval/adni/stage2_openai.json`
+- `results/examples/eval/adni/kg_manifest.json`
+- `results/examples/eval/adni/graph/...`
 
-```cypher
-:exit
-```
-
-## What ADNI subset is used right now
-
-The current real-data test run uses the following ADNI subset from `data/ADNI/adni_baseline_imputed.csv`:
-
-- all original non-SNP ADNIMERGE variables, excluding `PTID`, `duration`, and `event`
-- plus the first `50` SNP variables in the processed file
-
-Current counts:
-
-- `32` original ADNI variables
-- `67` ADSP exact-locus SNP variables
-- `99` total model features
-
-## What to run
-
-### Step 1: build the knowledge graph
-
-This runs Stage 1, Stage 2, and Stage 3, writes Stage 1/2 JSON files, stores the graph in Neo4j, and exports visualizable graph artifacts.
-
-OpenAI example:
+### 2. Fit KASurv models from the saved manifest
 
 ```bash
-python examples/main.py build_kg --provider openai --model gpt-5.4 --neo4j-password KasurvNeo4j2026!
+python examples/main.py run_models \
+  --manifest results/examples/eval/adni/kg_manifest.json \
+  --neo4j-password KasurvNeo4j2026!
 ```
 
-Anthropic example:
+Optional model subset:
 
 ```bash
-python examples/main.py build_kg --provider anthropic --model claude-sonnet-4-5 --neo4j-password KasurvNeo4j2026!
+python examples/main.py run_models \
+  --manifest results/examples/eval/adni/kg_manifest.json \
+  --neo4j-password KasurvNeo4j2026! \
+  --models ka_adaptive_lasso_cox,ka_random_survival_forest
 ```
 
-This creates a run directory under:
+## Full evaluation
 
-- `results/examples/`
+Use `full_eval` for the actual replicated benchmark-style workflow.
 
-For example:
+What it does:
+- builds or reuses the KG artifacts
+- tunes each model family by inner CV
+- runs replications for all tuned models
+- saves per-model performance and baseline-vs-KA comparisons
 
-- `results/examples/adni_build_20260430_123456/`
-
-Inside that run directory you will get:
-
-- `stage1.json`
-- `stage2_<provider>.json`
-- `kg_manifest.json`
-- `graph/kg_graph.json`
-- `graph/kg_graph.graphml`
-- `graph/kg_queries.cypher`
-
-`stage2_<provider>.json` stores the structured canonical claims and evidence records. The actual KG is stored in Neo4j and also exported to the files under `graph/`.
-
-The command will print the manifest path.
-
-### Step 2: run the survival models from the saved manifest
-
-Use the manifest printed by Step 1:
+### Run the current core datasets
 
 ```bash
-python examples/main.py run_models --manifest results/examples/adni_build_20260430_123456/kg_manifest.json --neo4j-password KasurvNeo4j2026!
+python examples/main.py full_eval \
+  --datasets ADNI,METABRIC,NKI70 \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026!
 ```
 
-This does not rebuild Stage 1 or Stage 2. It reconnects to Neo4j, computes Stage 3 scores, loads the ADNI subset, and fits Stage 4 models.
+### Run one dataset
 
-By default it fits:
+```bash
+python examples/main.py full_eval \
+  --datasets ADNI \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026!
+```
 
+### Run SUPPORT
+
+```bash
+python examples/main.py full_eval \
+  --datasets SUPPORT \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026!
+```
+
+### Run RHC
+
+```bash
+python examples/main.py full_eval \
+  --datasets RHC \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026!
+```
+
+### Reuse behavior
+
+By default:
+- `Stage 1` is reused if `stage1.json` exists
+- `Stage 2` is reused if `stage2_<provider>.json` exists
+- tuning files are reused if they exist
+- replication files are reused if they are already in the current per-model format
+
+Force recomputation only when needed:
+
+```bash
+python examples/main.py full_eval \
+  --datasets ADNI,METABRIC,NKI70 \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026! \
+  --force-stage1
+```
+
+```bash
+python examples/main.py full_eval \
+  --datasets ADNI,METABRIC,NKI70 \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026! \
+  --force-stage2
+```
+
+```bash
+python examples/main.py full_eval \
+  --datasets ADNI,METABRIC,NKI70 \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026! \
+  --force-tuning
+```
+
+```bash
+python examples/main.py full_eval \
+  --datasets ADNI,METABRIC,NKI70 \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026! \
+  --force-replications
+```
+
+## Plot results
+
+Build a combined summary from the existing `eval/` and `benchmark/` folders, then generate figures:
+
+```bash
+python examples/main.py plot_results
+```
+
+Optional explicit paths:
+
+```bash
+python examples/main.py plot_results \
+  --results-root results/examples \
+  --summary results/examples/summary.json \
+  --output-dir results/examples/plots
+```
+
+This writes:
+- combined summary:
+  - `results/examples/summary.json`
+- figures:
+  - `results/examples/plots/`
+
+## What to run now
+
+### SUPPORT
+
+Regenerate the SUPPORT baseline file and placeholder direct-weight file:
+
+```bash
+python data/support_preprocess.py
+```
+
+Run KASurv on SUPPORT:
+
+```bash
+python examples/main.py full_eval \
+  --datasets SUPPORT \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026! \
+  --force-stage1 \
+  --force-stage2 \
+  --force-tuning \
+  --force-replications
+```
+
+Run benchmark models on the same persisted splits:
+
+```bash
+python examples/benchmark.py \
+  --full-eval \
+  --datasets SUPPORT \
+  --models llm_ac,llm_rsf,coxph,ac,rsf \
+  --force-tuning \
+  --force-replications
+```
+
+Important:
+- `data/SUPPORT/direct_weights_from_llm.json` now contains an explicit GPT-derived direct prior
+- `data/RHC/direct_weights_from_llm.json` now contains an explicit GPT-derived direct prior
+
+### RHC
+
+Regenerate the RHC baseline file from `SurvSet`:
+
+```bash
+python data/rhc_preprocess.py
+```
+
+Run KASurv on RHC:
+
+```bash
+python examples/main.py full_eval \
+  --datasets RHC \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026! \
+  --force-stage1 \
+  --force-stage2 \
+  --force-tuning \
+  --force-replications
+```
+
+Run benchmark models on the same persisted splits:
+
+```bash
+python examples/benchmark.py \
+  --full-eval \
+  --datasets RHC \
+  --models llm_ac,llm_rsf,coxph,ac,rsf \
+  --force-tuning \
+  --force-replications
+```
+
+### KASurv: rerun NKI70 with the improved query pipeline
+
+Use this when you want fresh Stage 1 retrieval and fresh Stage 2 canonicalization for NKI70:
+
+```bash
+python examples/main.py full_eval \
+  --datasets NKI70 \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026! \
+  --force-stage1 \
+  --force-stage2 \
+  --force-tuning \
+  --force-replications
+```
+
+### KASurv: rerun METABRIC on the reduced feature set
+
+The default METABRIC path now points to:
+- `data/METABRIC/metabric_baseline_imputed_reduced.csv`
+
+Use:
+
+```bash
+python examples/main.py full_eval \
+  --datasets METABRIC \
+  --provider openai \
+  --model gpt-5.4 \
+  --neo4j-password KasurvNeo4j2026! \
+  --force-stage1 \
+  --force-stage2 \
+  --force-tuning \
+  --force-replications
+```
+
+### Benchmark: rerun METABRIC and NKI70 on the matching shared splits
+
+This uses:
+- the same shared outer train/test splits as `examples/main.py`
+- reduced METABRIC direct weights from:
+  - `data/METABRIC/direct_weights_from_llm_reduced.json`
+
+```bash
+python examples/benchmark.py \
+  --full-eval \
+  --datasets METABRIC,NKI70 \
+  --models llm_ac,llm_rsf,coxph,ac,rsf \
+  --force-tuning \
+  --force-replications
+```
+
+### Rebuild plots after reruns
+
+```bash
+python examples/main.py plot_results
+```
+
+## Main output files
+
+Per dataset:
+- `results/examples/eval/<dataset>/stage1.json`
+- `results/examples/eval/<dataset>/stage2_<provider>.json`
+- `results/examples/eval/<dataset>/kg_manifest.json`
+- `results/examples/eval/<dataset>/score_info.json`
+- `results/examples/eval/<dataset>/model_results.json`
+- `results/examples/eval/<dataset>/dataset_summary.json`
+- `results/examples/eval/<dataset>/tuning/...`
+- `results/examples/eval/<dataset>/replications/...`
+
+Combined across existing eval + benchmark folders:
+- `results/examples/summary.json`
+
+## Models currently evaluated
+
+Baselines:
+- `adaptive_lasso_cox`
+- `random_survival_forest`
+
+Knowledge-augmented:
 - `ka_adaptive_lasso_cox`
 - `ka_adaptive_group_lasso_cox`
 - `ka_random_survival_forest`
-- `ka_group_random_survival_forest`
 
-It writes back into the same run directory:
+`ka_group_random_survival_forest` is not part of the active evaluation path.
 
-- `score_info.json`
-- `model_results.json`
+## Plot interpretation
 
-### Optional: run only selected survival models
+The current plotting code combines:
+- KASurv results from `results/examples/eval/<dataset>/dataset_summary.json`
+- benchmark results from `results/examples/benchmark/<dataset>/dataset_summary.json`
 
-```bash
-python examples/main.py run_models --manifest results/examples/adni_build_20260430_123456/kg_manifest.json --neo4j-password KasurvNeo4j2026! --models ka_adaptive_lasso_cox,ka_random_survival_forest
-```
+It plots:
+- one lasso-family figure per dataset
+- one forest-family figure per dataset
+- all available benchmark baselines and KASurv methods on the same figure
+- per-model C-index / IBS curves only when the mean/std values are present
 
-## Benchmark baselines
+## Benchmark script
 
-A separate benchmark example is available at:
+There is also a separate baseline-only benchmark runner:
 
 - [examples/benchmark.py](/Users/taehyo/Local_Document/github_repos/KASurv/examples/benchmark.py)
 
-It benchmarks these four baselines:
-
-- `llm_ac`
-- `llm_rsf`
-- `ac`
-- `rsf`
-
-Supported benchmark datasets:
-
-- `ADNI`
-- `METABRIC`
-- `NKI70`
-
-### Local benchmark examples
-
-All four benchmark models on ADNI:
+Example:
 
 ```bash
-python examples/benchmark.py --dataset ADNI --models llm_ac,llm_rsf,ac,rsf --test-size 0.5 --seed 42
+python examples/benchmark.py \
+  --dataset ADNI \
+  --models llm_ac,llm_rsf,ac,rsf \
+  --test-size 0.5 \
+  --seed 42
 ```
 
-All four benchmark models on METABRIC:
+Full benchmark evaluation:
 
 ```bash
-python examples/benchmark.py --dataset METABRIC --models llm_ac,llm_rsf,ac,rsf --test-size 0.5 --seed 42
+python examples/benchmark.py \
+  --full-eval \
+  --datasets ADNI,METABRIC,NKI70,SUPPORT \
+  --models llm_ac,llm_rsf,coxph,ac,rsf
 ```
 
-All four benchmark models on NKI70:
+## Notes
 
-```bash
-python examples/benchmark.py --dataset NKI70 --models llm_ac,llm_rsf,ac,rsf --test-size 0.5 --seed 42
-```
-
-ADNI, data-driven baselines only:
-
-```bash
-python examples/benchmark.py --dataset ADNI --models ac,rsf --test-size 0.5 --seed 42
-```
-
-METABRIC, data-driven baselines only:
-
-```bash
-python examples/benchmark.py --dataset METABRIC --models ac,rsf --test-size 0.5 --seed 42
-```
-
-NKI70, data-driven baselines only:
-
-```bash
-python examples/benchmark.py --dataset NKI70 --models ac,rsf --test-size 0.5 --seed 42
-```
-
-ADNI, LLM-guided baselines:
-
-```bash
-python examples/benchmark.py --dataset ADNI --models llm_ac,llm_rsf --test-size 0.5 --seed 42
-```
-
-The benchmark writes results to the fixed directory:
-
-- `results/examples/benchmark/benchmark_results.json`
-
-The saved JSON includes:
-
-- test-set `c_index`
-- test-set `integrated_brier_score`
-- ranked `feature_importance` for each fitted model
-
-### HPC benchmark submission
-
-The Slurm benchmark pipeline does two stages:
-
-1. `--tune-only` jobs tune Cox-family lambda values by test size using CV on the training split
-2. benchmark array jobs run the requested number of repetitions using the tuned lambdas
-
-Submit ADNI:
-
-```bash
-DATASET=ADNI bash slurm/submit_benchmarks.sh
-```
-
-Submit ADNI with all four models explicitly:
-
-```bash
-DATASET=ADNI MODELS=llm_ac,llm_rsf,ac,rsf bash slurm/submit_benchmarks.sh
-```
-
-Submit METABRIC with all four models explicitly:
-
-```bash
-DATASET=METABRIC MODELS=llm_ac,llm_rsf,ac,rsf bash slurm/submit_benchmarks.sh
-```
-
-Submit NKI70 with all four models explicitly:
-
-```bash
-DATASET=NKI70 MODELS=llm_ac,llm_rsf,ac,rsf bash slurm/submit_benchmarks.sh
-```
-
-Submit METABRIC:
-
-```bash
-DATASET=METABRIC bash slurm/submit_benchmarks.sh
-```
-
-Submit NKI70:
-
-```bash
-DATASET=NKI70 bash slurm/submit_benchmarks.sh
-```
-
-Submit data-driven baselines only:
-
-```bash
-DATASET=ADNI MODELS=ac,rsf bash slurm/submit_benchmarks.sh
-```
-
-Submit LLM-guided baselines with a custom weight file:
-
-```bash
-DATASET=ADNI MODELS=llm_ac,llm_rsf bash slurm/submit_benchmarks.sh
-```
-
-## Package API
-
-Minimal programmatic use:
-
-```python
-from kasurv import build
-
-kg = build(
-    dataset="ADNI",
-    provider="openai",
-    model="gpt-5.4",
-    neo4j_password="KasurvNeo4j2026!",
-)
-
-cox_w, rsf_w = kg.score(group=False)
-cox_wg, rsf_wg = kg.score(group=True)
-print(kg.last_score_info)
-```
-
-## What `kg.score(...)` returns
-
-### `kg.score(group=False)`
-
-Returns:
-
-- `cox_w`: feature-level Cox penalty weights, computed as `1 - s(feature)`
-- `rsf_w`: feature-level RSF proposal scores, computed as `s(feature)`
-
-### `kg.score(group=True)`
-
-Attempts grouped scoring with spectral clustering on the retained feature set.
-
-If stable group structure exists, it returns:
-
-- `cox_wg`: group-level Cox penalty weights, computed as `1 - s(group)`
-- `rsf_wg`: group-level RSF proposal scores, computed as `s(group)`
-
-If group structure is weak or unstable, it automatically falls back to the feature-level result.
-
-Extra details are stored in:
-
-```python
-kg.last_score_info
-```
+- `Stage 2` does not use free-form entity generation. It resolves to fixed canonical IDs from `data/<dataset>/dataset_config.json`.
+- `Stage 1` now uses feature names, aliases, and definitions when constructing retrieval queries.
+- The group-RSF variant has been removed from the active repo workflow.
+- Outer train/test splits are persisted under `results/examples/shared_splits/` and reused by both KASurv and benchmark full-eval runs.

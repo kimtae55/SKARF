@@ -274,13 +274,21 @@ class KnowledgeGraph:
             SET c.dataset = $dataset,
                 c.name = $name,
                 c.concept_type = $concept_type,
-                c.source = $source
+                c.source = $source,
+                c.aliases = $aliases,
+                c.surface_form = $surface_form,
+                c.surface_type = $surface_type,
+                c.resolution = $resolution
             """,
             id=concept.get("id") or self.concept_node_id(concept["name"], concept["type"]),
             dataset=self.dataset,
             name=concept["name"],
             concept_type=concept["type"],
             source=concept.get("source"),
+            aliases=json.dumps(concept.get("aliases", []), ensure_ascii=False),
+            surface_form=concept.get("surface_form"),
+            surface_type=concept.get("surface_type"),
+            resolution=concept.get("resolution"),
         )
 
     def _merge_claim(self, session, claim: dict[str, Any]) -> None:
@@ -312,7 +320,10 @@ class KnowledgeGraph:
                 q.source = $source,
                 q.reason = $reason,
                 q.feature_key = $feature_key,
-                q.feature_to_concept_relation = $feature_to_concept_relation
+                q.feature_to_concept_relation = $feature_to_concept_relation,
+                q.population = $population,
+                q.endpoint_context = $endpoint_context,
+                q.study_design = $study_design
             """,
             claim_id=claim["id"],
             dataset=self.dataset,
@@ -322,6 +333,9 @@ class KnowledgeGraph:
             reason=claim.get("reason"),
             feature_key=claim.get("feature_key"),
             feature_to_concept_relation=claim.get("feature_to_concept_relation"),
+            population=claim.get("population"),
+            endpoint_context=claim.get("endpoint"),
+            study_design=claim.get("study_design"),
         )
 
         session.run(
@@ -565,15 +579,27 @@ class KnowledgeGraph:
         edge = graph[source][target]
         return float(edge.get("weight", 1.0))
 
-    def _feature_scores(self, graph, tau: float, max_path_length: int) -> tuple[dict[str, float], dict[str, float]]:
+    def _feature_scores(
+        self,
+        graph,
+        tau: float,
+        max_path_length: int,
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, int], dict[str, int], dict[str, bool]]:
         outcome_id = self.outcome_node_id()
         raw_scores: dict[str, float] = {}
+        support_counts: dict[str, int] = {}
+        kept_counts: dict[str, float] = {}
+        included_flags: dict[str, bool] = {}
 
         for node_id, attrs in graph.nodes(data=True):
             if "Feature" not in attrs.get("labels", []):
                 continue
             feature_key = attrs["key"]
-            if not attrs.get("feature_included", False):
+            feature_included = bool(attrs.get("feature_included", False))
+            included_flags[feature_key] = feature_included
+            support_counts[feature_key] = int(attrs.get("n_supporting_papers", 0) or 0)
+            kept_counts[feature_key] = float(attrs.get("n_kept_papers", 0.0) or 0.0)
+            if not feature_included:
                 raw_scores[feature_key] = 0.0
                 continue
 
@@ -589,15 +615,30 @@ class KnowledgeGraph:
                     total += path_weight * (tau ** max(edge_count - 1, 0))
             raw_scores[feature_key] = total
 
-        max_raw = max(raw_scores.values(), default=0.0)
-        if max_raw <= 0:
+        positive_raw = [float(score) for score in raw_scores.values() if float(score) > 0.0]
+        max_raw = max(positive_raw, default=0.0)
+        max_kept = max(kept_counts.values(), default=0.0)
+
+        adjusted_scores: dict[str, float] = {}
+        for feature_key, score in raw_scores.items():
+            if not included_flags.get(feature_key, False):
+                adjusted_scores[feature_key] = 0.0
+                continue
+            path_component = (float(score) / max_raw) if max_raw > 0.0 else 0.0
+            kept_component = (float(kept_counts.get(feature_key, 0.0)) / max_kept) if max_kept > 0.0 else 0.0
+            # Evidence-aware smoothing: retain path dominance, reward retained coverage,
+            # and avoid collapsing semantically eligible features to an exact zero.
+            adjusted_scores[feature_key] = 0.05 + 0.75 * path_component + 0.20 * kept_component
+
+        max_adjusted = max(adjusted_scores.values(), default=0.0)
+        if max_adjusted <= 0.0:
             normalized = {feature_key: 0.0 for feature_key in raw_scores}
         else:
             normalized = {
-                feature_key: (score / max_raw if score > 0 else 0.0)
-                for feature_key, score in raw_scores.items()
+                feature_key: (float(score) / max_adjusted if float(score) > 0.0 else 0.0)
+                for feature_key, score in adjusted_scores.items()
             }
-        return raw_scores, normalized
+        return raw_scores, normalized, support_counts, {k: int(v) for k, v in kept_counts.items()}, included_flags
 
     def _feature_similarity(self, graph, feature_scores: dict[str, float]) -> tuple[list[str], np.ndarray]:
         retained_features = [
@@ -719,7 +760,11 @@ class KnowledgeGraph:
                 "No feature nodes were found for this dataset in Neo4j. Run kg.build() first, "
                 "or check that --replace-dataset did not clear the graph without rebuilding it."
             )
-        raw_scores, feature_scores = self._feature_scores(graph, tau=tau, max_path_length=max_path_length)
+        raw_scores, feature_scores, support_counts, kept_counts, included_flags = self._feature_scores(
+            graph,
+            tau=tau,
+            max_path_length=max_path_length,
+        )
         feature_weights = {feature_key: 1.0 - score for feature_key, score in feature_scores.items()}
 
         if not group:
@@ -728,6 +773,9 @@ class KnowledgeGraph:
                 "raw_feature_scores": raw_scores,
                 "feature_scores": feature_scores,
                 "feature_weights": feature_weights,
+                "n_supporting_papers": support_counts,
+                "n_kept_papers": kept_counts,
+                "feature_included": included_flags,
             }
             return feature_weights, feature_scores
 
@@ -739,6 +787,9 @@ class KnowledgeGraph:
                 "raw_feature_scores": raw_scores,
                 "feature_scores": feature_scores,
                 "feature_weights": feature_weights,
+                "n_supporting_papers": support_counts,
+                "n_kept_papers": kept_counts,
+                "feature_included": included_flags,
                 "reason": "no_stable_group_structure",
             }
             return feature_weights, feature_scores
@@ -755,6 +806,9 @@ class KnowledgeGraph:
                 "raw_feature_scores": raw_scores,
                 "feature_scores": feature_scores,
                 "feature_weights": feature_weights,
+                "n_supporting_papers": support_counts,
+                "n_kept_papers": kept_counts,
+                "feature_included": included_flags,
                 "reason": "unstable_spectral_partition",
             }
             return feature_weights, feature_scores
@@ -780,6 +834,9 @@ class KnowledgeGraph:
             "raw_feature_scores": raw_scores,
             "feature_scores": feature_scores,
             "feature_weights": feature_weights,
+            "n_supporting_papers": support_counts,
+            "n_kept_papers": kept_counts,
+            "feature_included": included_flags,
             "similarity_matrix": similarity.tolist(),
             "similarity_features": feature_keys,
             "group_assignments": named_assignments,

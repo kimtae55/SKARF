@@ -22,10 +22,12 @@ resolve_dataset_path() {
   local dataset="$1"
   case "${dataset}" in
     ADNI) echo "${PROJECT_ROOT}/data/ADNI/adni_baseline_imputed.csv" ;;
-    METABRIC) echo "${PROJECT_ROOT}/data/METABRIC/metabric_baseline_imputed.csv" ;;
+    METABRIC) echo "${PROJECT_ROOT}/data/METABRIC/metabric_baseline_imputed_reduced.csv" ;;
     NKI70) echo "${PROJECT_ROOT}/data/NKI70/nki70_baseline.csv" ;;
+    SUPPORT) echo "${PROJECT_ROOT}/data/SUPPORT/support_baseline_imputed.csv" ;;
+    RHC) echo "${PROJECT_ROOT}/data/RHC/rhc_baseline_imputed.csv" ;;
     *)
-      echo "Unsupported dataset: ${dataset}. Use ADNI, METABRIC, or NKI70." >&2
+      echo "Unsupported dataset: ${dataset}. Use ADNI, METABRIC, NKI70, SUPPORT, or RHC." >&2
       exit 1
       ;;
   esac
@@ -53,10 +55,10 @@ submit_one_dataset() {
   data_path_default=$(resolve_dataset_path "${dataset}")
   if [[ -n "${DATASETS}" ]]; then
     data_path="${data_path_default}"
-    weights_json="${PROJECT_ROOT}/data/${dataset}/weights.json"
+    weights_json="${PROJECT_ROOT}/data/${dataset}/direct_weights_from_llm.json"
   else
     data_path=${DATA_PATH:-${data_path_default}}
-    weights_json_default="${PROJECT_ROOT}/data/${dataset}/weights.json"
+    weights_json_default="${PROJECT_ROOT}/data/${dataset}/direct_weights_from_llm.json"
     weights_json=${WEIGHTS_JSON:-${weights_json_default}}
   fi
 

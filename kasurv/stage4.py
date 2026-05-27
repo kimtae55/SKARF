@@ -441,36 +441,5 @@ def fit_knowledge_random_survival_forest(
         random_state=random_state,
     )
 
-
-def fit_knowledge_group_random_survival_forest(
-    x_train: np.ndarray,
-    time_train: np.ndarray,
-    event_train: np.ndarray,
-    feature_names: list[str],
-    feature_scores: dict[str, float],
-    group_assignments: dict[str, str],
-    group_scores: dict[str, float],
-    epsilon: float = 0.1,
-    n_estimators: int = 50,
-    min_samples_split: int = 10,
-    min_samples_leaf: int = 5,
-    random_state: int = 42,
-) -> RandomSurvivalForestModel:
-    return fit_weighted_random_survival_forest(
-        x_train=x_train,
-        time_train=time_train,
-        event_train=event_train,
-        feature_names=feature_names,
-        feature_scores=feature_scores,
-        group_assignments=group_assignments,
-        group_scores=group_scores,
-        epsilon=epsilon,
-        n_estimators=n_estimators,
-        min_samples_split=min_samples_split,
-        min_samples_leaf=min_samples_leaf,
-        random_state=random_state,
-    )
-
-
 # Backward-compatibility alias for older code paths.
 fit_slanted_random_survival_forest = fit_weighted_random_survival_forest

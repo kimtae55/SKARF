@@ -16,7 +16,7 @@ python -m pip install -e .
 Required services and credentials:
 
 ```bash
-export OPENAI_API_KEY="<openai-api-key>"        # or ANTHROPIC_API_KEY
+export OPENAI_API_KEY="<openai-api-key>"        
 export NEO4J_URI="bolt://localhost:7687"
 export NEO4J_USERNAME="neo4j"
 export NEO4J_PASSWORD="<neo4j-password>"

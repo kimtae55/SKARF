@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -646,58 +647,153 @@ def normalize_positive_scores(values: dict[str, float], feature_names: list[str]
     return {name: float(cleaned[name] / max_value) for name in feature_names}
 
 
-def compute_enriched_rsf_feature_scores(
-    train_df: pd.DataFrame,
-    event_train: np.ndarray,
-    feature_names: list[str],
-) -> dict[str, float]:
+def _bh_monotone_qvalues(p_values: np.ndarray) -> np.ndarray:
+    p_values = np.asarray(p_values, dtype=float)
+    n = int(p_values.shape[0])
+    if n == 0:
+        return np.asarray([], dtype=float)
+    order = np.argsort(p_values, kind="mergesort")
+    ranked = p_values[order]
+    q_ranked = np.ones(n, dtype=float)
+    running = 1.0
+    for rev_idx in range(n - 1, -1, -1):
+        rank = rev_idx + 1
+        candidate = min(float(n) / float(rank) * float(ranked[rev_idx]), 1.0)
+        running = min(running, candidate)
+        q_ranked[rev_idx] = running
+    q_values = np.ones(n, dtype=float)
+    q_values[order] = q_ranked
+    return q_values
+
+
+def _looks_like_categorical_encoded(values: np.ndarray) -> bool:
+    finite = np.asarray(values, dtype=float)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        return False
+    unique = np.unique(finite)
+    if unique.size <= 1:
+        return False
+    if unique.size > 10:
+        return False
+    return bool(np.all(np.isclose(unique, np.round(unique), atol=1e-8)))
+
+
+def logrank_p_value_for_feature(
+    values: np.ndarray,
+    time: np.ndarray,
+    event: np.ndarray,
+    *,
+    max_categorical_levels: int = 12,
+) -> float:
     try:
-        from scipy.stats import chi2_contingency, ttest_ind
+        from scipy.stats import chi2
     except ImportError as exc:  # pragma: no cover
         raise ImportError("scipy is required. Install it with: pip install scipy") from exc
 
-    scores: dict[str, float] = {}
+    values_arr = np.asarray(values, dtype=float)
+    time_arr = np.asarray(time, dtype=float)
+    event_arr = np.asarray(event, dtype=bool)
+    mask = np.isfinite(values_arr) & np.isfinite(time_arr)
+    values_arr = values_arr[mask]
+    time_arr = time_arr[mask]
+    event_arr = event_arr[mask]
+    if values_arr.size < 4 or np.count_nonzero(event_arr) == 0 or np.unique(values_arr).size <= 1:
+        return 1.0
+
+    unique_values = np.unique(values_arr)
+    if unique_values.size <= max_categorical_levels and np.allclose(unique_values, np.round(unique_values), atol=1e-8):
+        groups = values_arr.astype(int)
+    else:
+        median = float(np.nanmedian(values_arr))
+        groups = (values_arr > median).astype(int)
+    group_values = np.unique(groups)
+    if group_values.size <= 1:
+        return 1.0
+
+    observed_minus_expected = np.zeros(group_values.size, dtype=float)
+    covariance = np.zeros((group_values.size, group_values.size), dtype=float)
+    for event_time in np.sort(np.unique(time_arr[event_arr])):
+        at_risk = time_arr >= event_time
+        events_at_time = (time_arr == event_time) & event_arr
+        n_total = float(np.count_nonzero(at_risk))
+        d_total = float(np.count_nonzero(events_at_time))
+        if n_total <= 1.0 or d_total <= 0.0:
+            continue
+        n_group = np.asarray([np.count_nonzero(at_risk & (groups == group)) for group in group_values], dtype=float)
+        d_group = np.asarray([np.count_nonzero(events_at_time & (groups == group)) for group in group_values], dtype=float)
+        expected = d_total * n_group / n_total
+        observed_minus_expected += d_group - expected
+        proportions = n_group / n_total
+        covariance += (d_total * (n_total - d_total) / (n_total - 1.0)) * (
+            np.diag(proportions) - np.outer(proportions, proportions)
+        )
+
+    if group_values.size == 2:
+        variance = float(covariance[0, 0])
+        if variance <= 1e-12:
+            return 1.0
+        statistic = float((observed_minus_expected[0] ** 2) / variance)
+        df = 1
+    else:
+        reduced_cov = covariance[:-1, :-1]
+        statistic = float(observed_minus_expected[:-1].T @ np.linalg.pinv(reduced_cov) @ observed_minus_expected[:-1])
+        df = int(group_values.size - 1)
+    if not np.isfinite(statistic) or statistic < 0.0:
+        return 1.0
+    return float(np.clip(chi2.sf(statistic, df), 1e-300, 1.0))
+
+
+def compute_enriched_rsf_qvalue_weights_from_matrix(
+    x_train: np.ndarray,
+    time_train: np.ndarray,
+    event_train: np.ndarray,
+    feature_names: list[str],
+) -> dict[str, float]:
+    x_train = np.asarray(x_train, dtype=float)
+    times = np.asarray(time_train, dtype=float)
     labels = np.asarray(event_train, dtype=int)
-    if len(np.unique(labels)) < 2:
+    n_features = x_train.shape[1]
+    if len(np.unique(labels)) < 2 or n_features == 0:
         return {name: 0.0 for name in feature_names}
 
-    for feature_name in feature_names:
-        series = train_df[feature_name]
-        if pd.api.types.is_numeric_dtype(series):
-            values = pd.to_numeric(series, errors="coerce").astype(float)
-            pos = values[labels == 1]
-            neg = values[labels == 0]
-            if float(values.nunique(dropna=True)) <= 1 or len(pos) < 2 or len(neg) < 2:
-                scores[feature_name] = 0.0
-                continue
-            try:
-                stat = ttest_ind(pos, neg, equal_var=False, nan_policy="omit")
-                p_value = float(stat.pvalue)
-            except Exception:
-                scores[feature_name] = 0.0
-                continue
-        else:
-            values = series.astype(str)
-            categories = sorted(values.dropna().unique().tolist())
-            if len(categories) <= 1:
-                scores[feature_name] = 0.0
-                continue
-            contingency = pd.crosstab(values, labels)
-            if contingency.shape[0] <= 1 or contingency.shape[1] <= 1:
-                scores[feature_name] = 0.0
-                continue
-            try:
-                _, p_value, _, _ = chi2_contingency(contingency.to_numpy(dtype=float))
-            except Exception:
-                scores[feature_name] = 0.0
-                continue
-
-        if not np.isfinite(p_value):
-            scores[feature_name] = 0.0
+    p_values = np.ones(n_features, dtype=float)
+    for idx, feature_name in enumerate(feature_names):
+        values = np.asarray(x_train[:, idx], dtype=float)
+        finite_mask = np.isfinite(values)
+        values = values[finite_mask]
+        local_labels = labels[finite_mask]
+        if values.size == 0 or len(np.unique(local_labels)) < 2 or np.unique(values).size <= 1:
+            p_values[idx] = 1.0
             continue
-        best_p = float(np.clip(p_value, 1e-300, 1.0))
-        scores[feature_name] = float(-np.log10(best_p))
-    return normalize_positive_scores(scores, feature_names)
+        try:
+            p_value = logrank_p_value_for_feature(values, times[finite_mask], local_labels)
+        except Exception:
+            p_value = 1.0
+        if not np.isfinite(p_value):
+            p_value = 1.0
+        p_values[idx] = float(np.clip(p_value, 1e-300, 1.0))
+
+    q_values = _bh_monotone_qvalues(p_values)
+    raw_weights = (1.0 / np.clip(q_values, 1e-300, 1.0)) - 1.0
+    raw_weights = np.where(np.isfinite(raw_weights) & (raw_weights > 0.0), raw_weights, 0.0)
+    return {name: float(raw_weights[idx]) for idx, name in enumerate(feature_names)}
+
+
+def compute_enriched_rsf_feature_scores(
+    train_df: pd.DataFrame,
+    time_train: np.ndarray,
+    event_train: np.ndarray,
+    feature_names: list[str],
+) -> dict[str, float]:
+    x_train, _, transformed_names, _ = preprocess_for_forest(train_df, train_df.iloc[:0].copy(), feature_names)
+    raw_weights = compute_enriched_rsf_qvalue_weights_from_matrix(
+        x_train=x_train,
+        time_train=time_train,
+        event_train=event_train,
+        feature_names=transformed_names,
+    )
+    return normalize_positive_scores(raw_weights, transformed_names)
 
 
 def preprocess_for_cox(
@@ -846,6 +942,18 @@ def fit_model_for_name(
             n_estimators=int(forest_trees),
             random_state=int(seed),
         )
+    if model_name == "enriched_rsf":
+        return fit_weighted_random_survival_forest(
+            x_train,
+            time_train,
+            event_train,
+            feature_names,
+            feature_scores=None,
+            per_tree_feature_scores_fn=compute_enriched_rsf_qvalue_weights_from_matrix,
+            epsilon=0.0,
+            n_estimators=int(forest_trees),
+            random_state=int(seed),
+        )
     if model_name in FEATURE_SCORE_MODELS:
         model_feature_scores = feature_scores_for_model(model_name, feature_scores, feature_names)
         return fit_weighted_random_survival_forest(
@@ -869,11 +977,7 @@ def benchmark_feature_scores_for_model(
     direct_feature_scores: dict[str, float] | None,
 ) -> dict[str, float] | None:
     if model_name == "enriched_rsf":
-        return compute_enriched_rsf_feature_scores(
-            train_df=train_df,
-            event_train=event_train,
-            feature_names=feature_names,
-        )
+        return None
     if model_name in FEATURE_SCORE_MODELS:
         return {name: float((direct_feature_scores or {}).get(name, 0.0)) for name in feature_names}
     return None
@@ -1612,6 +1716,9 @@ def main() -> None:
     parser.add_argument("--force-replications", action="store_true")
     parser.add_argument("--force-llm-priors", action="store_true")
     args = parser.parse_args()
+
+    if args.datasets is not None and not args.full_eval:
+        parser.error("--datasets is only valid with --full-eval. Use --dataset for a single benchmark split.")
 
     if args.full_eval:
         run_full_eval(args)

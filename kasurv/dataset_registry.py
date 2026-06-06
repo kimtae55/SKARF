@@ -10,6 +10,9 @@ import pandas as pd
 
 DATA_ROOT = Path("data")
 SUPPORTED_DATASETS = ["ADNI", "METABRIC", "NKI70", "TCGA", "SUPPORT", "RHC"]
+TCGA_MRNA_ANNOTATION_PATH = DATA_ROOT / "TCGA" / "tcga_mrna_feature_annotations.json"
+ADNI_SNP_ANNOTATION_PATH = DATA_ROOT / "ADNI" / "adni_snp_annotations.json"
+NKI70_FEATURE_ANNOTATION_PATH = DATA_ROOT / "NKI70" / "nki70_feature_annotations.json"
 
 
 def _slugify(value: str) -> str:
@@ -34,6 +37,28 @@ def _default_aliases(feature_key: str, name: str, extra: list[str] | None = None
             seen.add(key)
             out.append(str(item))
     return out
+
+
+def _load_json_map(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.exists():
+        return {}
+    payload = json.loads(path.read_text())
+    if not isinstance(payload, dict):
+        return {}
+    return {str(key): dict(value) for key, value in payload.items() if isinstance(value, dict)}
+
+
+def _annotation_terms(annotation: dict[str, Any]) -> list[str]:
+    terms: list[str] = []
+    for key in ("rsid", "gene", "nearest_gene", "locus", "mapped_trait", "name"):
+        value = annotation.get(key)
+        if value:
+            terms.append(str(value))
+    for key in ("aliases", "genes"):
+        values = annotation.get(key)
+        if isinstance(values, list):
+            terms.extend(str(value) for value in values if value)
+    return terms
 
 
 def _config_path(dataset: str) -> Path:
@@ -92,14 +117,29 @@ def _adni_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
         }
     snp_rule = cfg.get("dynamic_rules", {}).get("snp_columns", {})
     if column.startswith(str(snp_rule.get("prefix", "chr"))):
+        annotation = _load_json_map(ADNI_SNP_ANNOTATION_PATH).get(column, {})
+        annotation_terms = _annotation_terms(annotation)
+        preferred_name = str(annotation.get("rsid") or annotation.get("gene") or annotation.get("nearest_gene") or column)
+        definition = str(snp_rule["definition_template"]).format(column=column, name=column)
+        if annotation_terms:
+            definition = f"{definition}; annotated aliases: {', '.join(annotation_terms[:8])}"
         return {
-            "name": column,
-            "definition": str(snp_rule["definition_template"]).format(column=column, name=column),
+            "name": preferred_name,
+            "definition": definition,
             "concept_type": snp_rule["concept_type"],
             "feature_to_concept_relation": snp_rule["feature_to_concept_relation"],
-            "stage1_name": column,
-            "stage1_concept": snp_rule.get("concept"),
-            "aliases": _default_aliases(column, column, [column]),
+            "stage1_name": preferred_name,
+            "stage1_concept": "gene" if annotation.get("gene") and not annotation.get("rsid") else snp_rule.get("concept"),
+            "aliases": _default_aliases(
+                column,
+                preferred_name,
+                [
+                    column,
+                    *annotation_terms,
+                    *[f"{term} Alzheimer's disease" for term in annotation_terms[:4]],
+                    *[f"{term} Alzheimer disease" for term in annotation_terms[:4]],
+                ],
+            ),
         }
     raise KeyError(f"No ADNI feature specification for column: {column}")
 
@@ -148,6 +188,8 @@ def _metabric_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
                     token,
                     f"{token} mutated",
                     f"{token} mutation",
+                    f"{token} breast cancer",
+                    f"{token} breast cancer mutation",
                 ],
             ),
         }
@@ -167,6 +209,10 @@ def _metabric_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
             [
                 token,
                 f"{token} expression",
+                f"{token} breast cancer",
+                f"{token} breast cancer expression",
+                f"{token} prognosis",
+                f"{token} survival",
             ],
         ),
     }
@@ -185,6 +231,13 @@ def _looks_like_probe_identifier(value: str, cfg: dict[str, Any]) -> bool:
 
 
 def _normalize_nki70_label(column: str, cfg: dict[str, Any]) -> tuple[str, str, str, list[str], str | None]:
+    annotation = _load_json_map(NKI70_FEATURE_ANNOTATION_PATH).get(column, {})
+    if annotation:
+        gene = str(annotation.get("gene") or column).strip()
+        aliases = _annotation_terms(annotation)
+        if gene.upper().startswith("NKI70 "):
+            return gene, f"transcript probe {gene}", "transcript_probe", aliases, None
+        return gene, f"{gene} expression", "gene_expression", aliases, "gene"
     if _looks_like_probe_identifier(column, cfg):
         label = column.upper()
         probe_aliases = [label]
@@ -238,6 +291,19 @@ def _normalize_tcga_mirna_label(column: str) -> tuple[str, str, list[str]]:
     return raw, f"{name} expression", aliases
 
 
+def _load_tcga_mrna_annotations() -> dict[str, dict[str, Any]]:
+    if not TCGA_MRNA_ANNOTATION_PATH.exists():
+        return {}
+    try:
+        payload = json.loads(TCGA_MRNA_ANNOTATION_PATH.read_text())
+    except Exception:
+        return {}
+    annotations = payload.get("annotations", payload)
+    if not isinstance(annotations, dict):
+        return {}
+    return {str(key): dict(value or {}) for key, value in annotations.items() if isinstance(value, dict)}
+
+
 def _tcga_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
     curated = cfg.get("curated_feature_specs", {})
     if column in curated:
@@ -251,15 +317,56 @@ def _tcga_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
             "stage1_concept": spec.get("concept"),
             "aliases": _default_aliases(column, spec["name"], spec.get("aliases")),
         }
-    raw, name, extra_aliases = _normalize_tcga_mirna_label(column)
-    rule = cfg.get("dynamic_rules", {})["mirna_expression"]
+    dynamic_rules = cfg.get("dynamic_rules", {})
+    raw = str(column)
+    if raw.lower().startswith("hsa-"):
+        raw, name, extra_aliases = _normalize_tcga_mirna_label(column)
+        rule = dynamic_rules["mirna_expression"]
+        stage1_concept = "microRNA"
+        definition = ""
+        stage1_name = raw
+    else:
+        stable_id = raw.split(".", 1)[0]
+        annotations = _load_tcga_mrna_annotations()
+        annotation = annotations.get(raw) or annotations.get(stable_id) or {}
+        gene_symbol = str(annotation.get("gene_symbol") or "").strip()
+        gene_name = str(annotation.get("gene_name") or "").strip()
+        if gene_symbol and gene_symbol.lower() != "unknown":
+            name = f"{gene_symbol} expression"
+            if gene_name and gene_name.lower() != "unknown" and gene_name.lower() != gene_symbol.lower():
+                definition_name = f"{gene_symbol} ({gene_name})"
+            else:
+                definition_name = gene_symbol
+            definition = str(
+                annotation.get("definition")
+                or f"mRNA expression measurement for {definition_name}, encoded by Ensembl gene {stable_id}, in the TCGA-BRCA breast cancer cohort"
+            )
+            annotation_aliases = [str(item) for item in list(annotation.get("aliases", []) or [])]
+            extra_aliases = [
+                raw,
+                stable_id,
+                gene_symbol,
+                f"{gene_symbol} gene",
+                f"{gene_symbol} expression",
+                gene_name,
+                f"{gene_name} expression" if gene_name else "",
+                *annotation_aliases,
+            ]
+            stage1_name = gene_symbol
+        else:
+            name = f"{stable_id} expression"
+            definition = ""
+            extra_aliases = [raw, stable_id, name]
+            stage1_name = stable_id
+        rule = dynamic_rules["mrna_expression"]
+        stage1_concept = "gene"
     return {
         "name": name,
-        "definition": str(rule["definition_template"]).format(name=name, column=column),
+        "definition": definition or str(rule["definition_template"]).format(name=name, column=column),
         "concept_type": rule["concept_type"],
         "feature_to_concept_relation": rule["feature_to_concept_relation"],
-        "stage1_name": raw,
-        "stage1_concept": "microRNA",
+        "stage1_name": stage1_name if not raw.lower().startswith("hsa-") else raw,
+        "stage1_concept": stage1_concept,
         "aliases": _default_aliases(column, name, extra_aliases),
     }
 

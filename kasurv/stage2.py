@@ -1,10 +1,9 @@
-"""Stage 2: validate and canonicalize Stage 1 evidence with an LLM.
+"""Stage 2: validate and canonicalize Stage 1 PubMed evidence with an LLM.
 
 This stage consumes the Stage 1 JSON, then:
-1. validates whether a PubTator3 feature/outcome/entity mapping matches the
-   intended dataset variable definition;
-2. if Stage 1 used PubMed fallback, canonicalizes article evidence into a
-   controlled relation schema; and
+1. validates whether PubMed abstract evidence matches the intended dataset
+   variable and endpoint definitions;
+2. canonicalizes retained article evidence into a controlled relation schema;
 3. writes per-paper records and aggregated edge statistics that Stage 3 can use
    deterministically to compute edge weights.
 
@@ -32,6 +31,7 @@ STAGE1_DEFAULT = Path("results/stage1/adni_stage1.json")
 OUTDIR = Path("results/stage2")
 TEMPERATURE = 0.0
 MAX_TOKENS = 4000
+MAX_RETRIES = 3
 
 RELATION_TYPES = [
     "risk_factor_for",
@@ -72,9 +72,17 @@ POLARITY_ALIASES = {
 
 
 class LLMClient:
-    def __init__(self, provider: str, model: str):
+    def __init__(self, provider: str, model: str, *, initial_usage: dict[str, Any] | None = None):
         self.provider = provider
         self.model = model
+        self.usage = self._empty_usage()
+        if initial_usage:
+            for key, value in initial_usage.items():
+                if key in self.usage and isinstance(self.usage[key], int):
+                    try:
+                        self.usage[key] = int(value)
+                    except (TypeError, ValueError):
+                        continue
         if provider == "openai":
             from openai import OpenAI
 
@@ -88,32 +96,90 @@ class LLMClient:
         else:
             raise ValueError(f"Unsupported provider: {provider}")
 
+    def _empty_usage(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "temperature": TEMPERATURE,
+            "max_tokens": MAX_TOKENS if self.provider == "anthropic" else None,
+            "max_retries": MAX_RETRIES,
+            "usage_scope": "stage2_llm_calls",
+            "api_calls": 0,
+            "successful_json_responses": 0,
+            "failed_json_parse_attempts": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+        }
+
+    @staticmethod
+    def _usage_value(usage: Any, *names: str) -> int:
+        for name in names:
+            if isinstance(usage, dict):
+                value = usage.get(name)
+            else:
+                value = getattr(usage, name, None)
+            if value is None:
+                continue
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    def _record_usage(self, response: Any) -> None:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        input_tokens = self._usage_value(usage, "prompt_tokens", "input_tokens")
+        output_tokens = self._usage_value(usage, "completion_tokens", "output_tokens")
+        total_tokens = self._usage_value(usage, "total_tokens")
+        if total_tokens <= 0 and (input_tokens > 0 or output_tokens > 0):
+            total_tokens = input_tokens + output_tokens
+        self.usage["input_tokens"] += input_tokens
+        self.usage["output_tokens"] += output_tokens
+        self.usage["total_tokens"] += total_tokens
+
+    def usage_summary(self) -> dict[str, Any]:
+        return dict(self.usage)
+
     def json_response(self, prompt: str) -> dict[str, Any]:
-        if self.provider == "openai":
-            response = self.client.chat.completions.create(
-                model=self.model,
-                temperature=TEMPERATURE,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": "Return only valid JSON."},
-                    {"role": "user", "content": prompt},
-                ],
-            )
-            text = response.choices[0].message.content or "{}"
-        else:
-            response = self.client.messages.create(
-                model=self.model,
-                temperature=TEMPERATURE,
-                max_tokens=MAX_TOKENS,
-                system="Return only valid JSON.",
-                messages=[{"role": "user", "content": prompt}],
-            )
-            text_parts = []
-            for block in response.content:
-                if getattr(block, "type", None) == "text":
-                    text_parts.append(block.text)
-            text = "\n".join(text_parts) or "{}"
-        return parse_json_object(text)
+        last_error: Exception | None = None
+        for _attempt in range(MAX_RETRIES):
+            if self.provider == "openai":
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    temperature=TEMPERATURE,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {"role": "system", "content": "Return only valid JSON."},
+                        {"role": "user", "content": prompt},
+                    ],
+                )
+                text = response.choices[0].message.content or "{}"
+            else:
+                response = self.client.messages.create(
+                    model=self.model,
+                    temperature=TEMPERATURE,
+                    max_tokens=MAX_TOKENS,
+                    system="Return only valid JSON.",
+                    messages=[{"role": "user", "content": prompt}],
+                )
+                text_parts = []
+                for block in response.content:
+                    if getattr(block, "type", None) == "text":
+                        text_parts.append(block.text)
+                text = "\n".join(text_parts) or "{}"
+            self.usage["api_calls"] += 1
+            self._record_usage(response)
+            try:
+                parsed = parse_json_object(text)
+                self.usage["successful_json_responses"] += 1
+                return parsed
+            except Exception as exc:
+                self.usage["failed_json_parse_attempts"] += 1
+                last_error = exc
+        raise ValueError(f"LLM did not return valid JSON after {MAX_RETRIES} attempts") from last_error
 
 
 def parse_json_object(text: str) -> dict[str, Any]:
@@ -332,7 +398,8 @@ def top_pubtator_papers(feature_record: dict[str, Any], limit: int = 10) -> list
 
 
 def top_pubmed_articles(feature_record: dict[str, Any], limit: int = 10) -> list[dict[str, Any]]:
-    articles = feature_record["pubmed_fallback"].get("articles", [])
+    pubmed_block = feature_record.get("pubmed_abstracts") or feature_record.get("pubmed_fallback") or {}
+    articles = pubmed_block.get("articles", [])
     if isinstance(articles, list):
         return articles[:limit]
     return []
@@ -507,7 +574,7 @@ def build_pubmed_canonicalization_prompt(dataset: str, outcome: dict[str, Any], 
         )
 
     return f"""
-You are canonicalizing fallback PubMed evidence into a fixed biomedical relation schema.
+You are canonicalizing PubMed abstract evidence into a fixed biomedical relation schema.
 
 {FALLBACK_FEWSHOT}
 
@@ -659,10 +726,12 @@ def aggregate_feature(
     support = sum(r["polarity"] == "support" for r in kept)
     contradict = sum(r["polarity"] == "contradict" for r in kept)
     unclear = sum(r["polarity"] == "unclear" for r in kept)
-    feature_included = feature_match_decision == "accept" and not (support > 0 and contradict > 0)
+    feature_included = feature_match_decision == "accept" and support > 0 and not (support > 0 and contradict > 0)
     exclusion_reason = None
     if feature_match_decision != "accept":
         exclusion_reason = "feature_entity_rejected"
+    elif support <= 0:
+        exclusion_reason = "no_supporting_literature"
     elif support > 0 and contradict > 0:
         exclusion_reason = "direct_support_and_contradiction_conflict"
 
@@ -786,12 +855,13 @@ def process_feature(
     concept_bank_by_id: dict[str, dict[str, Any]],
     concept_bank_by_alias: dict[str, list[dict[str, Any]]],
 ) -> dict[str, Any]:
-    if feature_record["pubmed_fallback"].get("used", False):
-        route = "pubmed_fallback"
+    pubmed_block = feature_record.get("pubmed_abstracts") or feature_record.get("pubmed_fallback") or {}
+    if pubmed_block.get("used", False):
+        route = "pubmed_abstract"
         prompt = build_pubmed_canonicalization_prompt(dataset, outcome, feature_key, feature_meta, feature_record)
         response = llm.json_response(prompt)
         feature_match_decision = "accept"
-        feature_match_reason = "fallback canonicalization used"
+        feature_match_reason = "PubMed abstract canonicalization used"
         default_feature_to_concept = feature_meta["feature_to_concept_relation"]
     else:
         route = "pubtator3_validation"
@@ -866,7 +936,8 @@ def build_stage2_bundle(
 ) -> dict[str, Any]:
     dataset = stage1["dataset"]
     dataset_defs = stage2_definitions(dataset, stage1.get("data_path"))
-    llm = LLMClient(provider=provider, model=model)
+    initial_usage = (existing_payload or {}).get("llm_usage") if isinstance(existing_payload, dict) else None
+    llm = LLMClient(provider=provider, model=model, initial_usage=initial_usage if isinstance(initial_usage, dict) else None)
     concept_bank_by_id, concept_bank_by_alias = build_concept_bank_indexes(dataset_defs)
 
     outcome = {
@@ -896,6 +967,7 @@ def build_stage2_bundle(
         "stage1_source": str(stage1_source),
         "outcome": outcome,
         "features": features,
+        "llm_usage": llm.usage_summary(),
     }
     for feature_key, feature_record in tqdm(feature_items, desc=f"Stage 2 [{dataset}]", unit="feature"):
         if feature_key in features:
@@ -911,10 +983,12 @@ def build_stage2_bundle(
             concept_bank_by_id,
             concept_bank_by_alias,
         )
+        payload["llm_usage"] = llm.usage_summary()
         if checkpoint_path is not None:
             checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
             checkpoint_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
 
+    payload["llm_usage"] = llm.usage_summary()
     return payload
 
 

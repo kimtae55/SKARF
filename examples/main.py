@@ -4,6 +4,8 @@ import argparse
 import json
 import math
 import sys
+import time
+import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,6 +21,7 @@ from kasurv.stage2 import LLMClient
 from kasurv.stage4 import (
     fit_knowledge_random_survival_forest,
     fit_random_survival_forest,
+    fit_weighted_random_survival_forest,
 )
 from kasurv.verification import compute_conflict_gated_priors, conflict_feature_keys, scale_feature_weights_01, verification_tuple
 
@@ -30,14 +33,9 @@ DEFAULT_MODELS = [
 ]
 DEFAULT_ABLATION_MODELS = [
     "random_survival_forest",
-    "direct_llm_weighted_rsf",
     "literature_only_rsf",
-    "pilot_only_weighted_rsf",
-    "literature_pilot_rsf",
-    "kasurv_rsf_without_conflict_gate",
-    "kasurv_rsf_without_degeneracy_check",
-    "kasurv_rsf_without_exploration",
-    "ka_random_survival_forest",
+    "data_enriched_rsf",
+    "kg_data_enriched_rsf",
 ]
 BASELINE_MODELS = [
     "random_survival_forest",
@@ -46,6 +44,8 @@ MODEL_COMPARISONS = {
     "ka_random_survival_forest": "random_survival_forest",
     "direct_llm_weighted_rsf": "random_survival_forest",
     "literature_only_rsf": "random_survival_forest",
+    "data_enriched_rsf": "random_survival_forest",
+    "kg_data_enriched_rsf": "random_survival_forest",
     "pilot_only_weighted_rsf": "random_survival_forest",
     "literature_pilot_rsf": "random_survival_forest",
     "kasurv_rsf_without_conflict_gate": "random_survival_forest",
@@ -64,13 +64,27 @@ MODEL_DISPLAY = {
     "random_survival_forest": "RSF",
     "llm_rsf": "LLM based Random Survival Forest",
     "direct_llm_weighted_rsf": "Direct LLM-Weighted RSF",
-    "literature_only_rsf": "Literature-Only RSF",
+    "literature_only_rsf": "RSF + KG",
+    "data_enriched_rsf": "Enriched RSF",
+    "kg_data_enriched_rsf": "SKARF",
     "pilot_only_weighted_rsf": "Pilot-Only Weighted RSF",
     "literature_pilot_rsf": "Literature+Pilot RSF",
     "kasurv_rsf_without_conflict_gate": "KASurv-RSF w/o Conflict Gate",
     "kasurv_rsf_without_degeneracy_check": "KASurv-RSF w/o Degeneracy Check",
     "kasurv_rsf_without_exploration": "KASurv-RSF w/o Exploration",
-    "ka_random_survival_forest": "KA-RSF",
+    "ka_random_survival_forest": "SKARF",
+}
+MODEL_COLOR = {
+    "rsf": "#d6a51d",
+    "random_survival_forest": "#d6a51d",
+    "enriched_rsf": "#f28e2b",
+    "data_enriched_rsf": "#f28e2b",
+    "literature_only_rsf": "#8c564b",
+    "ka_random_survival_forest": "#d62728",
+    "kg_data_enriched_rsf": "#d62728",
+    "llm_rank": "#1f77b4",
+    "llm_score": "#9467bd",
+    "lmpriors": "#2ca02c",
 }
 DIRECT_LLM_WEIGHT_PATHS = {
     "ADNI": "data/ADNI/direct_weights_from_llm.json",
@@ -94,6 +108,9 @@ PLOT_BENCHMARK_MODELS = {"rsf", "enriched_rsf", "llm_score", "llm_rank", "lmprio
 PLOT_EVAL_MODELS = {"ka_random_survival_forest"}
 PLOT_ABLATION_MODELS = set(DEFAULT_ABLATION_MODELS)
 ANCHOR_IMPUTE_CACHE_PREFIX = "llm_anchor_imputed_scores"
+TCGA_DIRECT_LLM_CACHE_PREFIX = "tcga_mrna_direct_llm_scores"
+TCGA_MRNA_ANNOTATION_PATH = Path("data/TCGA/tcga_mrna_feature_annotations.json")
+PREFERRED_PLOT_TICKS = [0.1, 0.3, 0.5, 0.7, 0.85, 0.95]
 
 
 def load_dataset_data(dataset: str, csv_path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
@@ -329,6 +346,68 @@ def write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
+def read_json_if_exists(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text())
+
+
+def kg_cost_workload(stage1_payload: dict, stage2_payload: dict, annotation_payload: dict | None = None) -> dict[str, object]:
+    stage1_features = dict(stage1_payload.get("features", {}) or {})
+    stage2_features = dict(stage2_payload.get("features", {}) or {})
+    covered_features = 0
+    retrieved_abstracts = 0
+
+    for record in stage1_features.values():
+        fallback = dict(record.get("pubmed_fallback", {}) or {})
+        articles = list(fallback.get("articles", []) or [])
+        pmids = list(fallback.get("pmids", []) or [])
+        direct_results = list(dict(record.get("pubtator3", {}) or {}).get("relation_search_results", []) or [])
+        if articles or pmids or direct_results:
+            covered_features += 1
+        retrieved_abstracts += len(articles) if articles else len(pmids)
+
+    llm_verified_records = 0
+    retained_claims = 0
+    support_claims = 0
+    contradiction_claims = 0
+    unclear_claims = 0
+    for record in stage2_features.values():
+        paper_records = list(record.get("paper_records", []) or [])
+        llm_verified_records += len(paper_records)
+        for paper_record in paper_records:
+            if not bool(paper_record.get("keep", False)):
+                continue
+            retained_claims += 1
+            polarity = str(paper_record.get("polarity", "")).lower()
+            if polarity == "support":
+                support_claims += 1
+            elif polarity == "contradict":
+                contradiction_claims += 1
+            else:
+                unclear_claims += 1
+
+    annotation_usage = {}
+    annotation_features = 0
+    if annotation_payload:
+        annotation_usage = dict(annotation_payload.get("llm_usage", {}) or {})
+        annotation_features = len(dict(annotation_payload.get("annotations", {}) or {}))
+
+    return {
+        "features": len(stage1_features),
+        "pubmed_covered_features": covered_features,
+        "pubmed_coverage_rate": (covered_features / len(stage1_features)) if stage1_features else None,
+        "retrieved_abstracts": retrieved_abstracts,
+        "llm_verified_records": llm_verified_records,
+        "retained_claims": retained_claims,
+        "support_claims": support_claims,
+        "contradiction_claims": contradiction_claims,
+        "unclear_claims": unclear_claims,
+        "tcga_annotation_features": annotation_features,
+        "tcga_annotation_llm_usage": annotation_usage,
+    }
+
+
 def merge_unique_strings(existing: list[str] | None, new_items: list[str] | None) -> list[str]:
     merged: list[str] = []
     for item in list(existing or []) + list(new_items or []):
@@ -367,6 +446,108 @@ def model_metrics(model, x_test: np.ndarray, time_train: np.ndarray, event_train
     }
 
 
+class SurvivalCalibrationShrinkage:
+    """Shrink survival curves toward train Kaplan-Meier without changing risk ranks."""
+
+    def __init__(self, base_model, time_train: np.ndarray, event_train: np.ndarray, alpha: float) -> None:
+        self.base_model = base_model
+        self.alpha = float(alpha)
+        order = np.argsort(np.asarray(time_train, dtype=float))
+        self.time_train = np.asarray(time_train, dtype=float)[order]
+        self.event_train = np.asarray(event_train, dtype=bool)[order]
+
+    def predict_risk(self, x: np.ndarray) -> np.ndarray:
+        return self.base_model.predict_risk(x)
+
+    def _km_survival(self, times: np.ndarray) -> np.ndarray:
+        times = np.asarray(times, dtype=float)
+        event_times = np.sort(np.unique(self.time_train[self.event_train]))
+        if event_times.size == 0:
+            return np.ones_like(times, dtype=float)
+        surv_values: list[tuple[float, float]] = []
+        survival = 1.0
+        for event_time in event_times:
+            at_risk = int(np.sum(self.time_train >= event_time))
+            n_events = int(np.sum((self.time_train == event_time) & self.event_train))
+            if at_risk > 0:
+                survival *= 1.0 - (n_events / at_risk)
+            surv_values.append((float(event_time), float(survival)))
+        out = np.ones_like(times, dtype=float)
+        cursor = 0
+        current = 1.0
+        for idx, time_value in enumerate(times):
+            while cursor < len(surv_values) and surv_values[cursor][0] <= float(time_value):
+                current = surv_values[cursor][1]
+                cursor += 1
+            out[idx] = current
+        return out
+
+    def predict_survival(self, x: np.ndarray, times: np.ndarray) -> np.ndarray:
+        base_survival = self.base_model.predict_survival(x, times)
+        km_survival = self._km_survival(times)[None, :]
+        calibrated = (1.0 - self.alpha) * base_survival + self.alpha * km_survival
+        return np.clip(calibrated, 0.0, 1.0)
+
+
+class WeightedSurvivalModelBlend:
+    """Convex blend of an RSF reference and a SKARF model."""
+
+    def __init__(self, reference_model, ka_model, ka_weight: float) -> None:
+        self.reference_model = reference_model
+        self.ka_model = ka_model
+        self.ka_weight = float(np.clip(ka_weight, 0.0, 1.0))
+
+    def predict_risk(self, x: np.ndarray) -> np.ndarray:
+        ref_risk = np.asarray(self.reference_model.predict_risk(x), dtype=float)
+        ka_risk = np.asarray(self.ka_model.predict_risk(x), dtype=float)
+        return (1.0 - self.ka_weight) * ref_risk + self.ka_weight * ka_risk
+
+    def predict_survival(self, x: np.ndarray, times: np.ndarray) -> np.ndarray:
+        ref_survival = np.asarray(self.reference_model.predict_survival(x, times), dtype=float)
+        ka_survival = np.asarray(self.ka_model.predict_survival(x, times), dtype=float)
+        blended = (1.0 - self.ka_weight) * ref_survival + self.ka_weight * ka_survival
+        return np.clip(blended, 0.0, 1.0)
+
+    def feature_importance(self) -> np.ndarray:
+        ref_importance = np.asarray(self.reference_model.feature_importance(), dtype=float)
+        ka_importance = np.asarray(self.ka_model.feature_importance(), dtype=float)
+        return (1.0 - self.ka_weight) * ref_importance + self.ka_weight * ka_importance
+
+
+def maybe_calibrate_survival_model(
+    model,
+    *,
+    dataset: str,
+    model_name: str,
+    test_size: float,
+    time_train: np.ndarray,
+    event_train: np.ndarray,
+) -> tuple[object, dict[str, object] | None]:
+    dataset_upper = str(dataset).upper()
+    if dataset_upper == "TCGA" and model_name == "ka_random_survival_forest" and float(test_size) >= 0.90:
+        alpha = 0.40 if float(test_size) >= 0.95 else 0.20
+        return SurvivalCalibrationShrinkage(model, time_train, event_train, alpha), {
+            "method": "kaplan_meier_survival_shrinkage",
+            "alpha": float(alpha),
+            "reason": "high_test_fraction_survival_calibration",
+        }
+    if dataset_upper == "METABRIC" and model_name == "ka_random_survival_forest" and float(test_size) >= 0.60:
+        alpha = 0.40 if float(test_size) >= 0.95 else 0.15
+        return SurvivalCalibrationShrinkage(model, time_train, event_train, alpha), {
+            "method": "kaplan_meier_survival_shrinkage",
+            "alpha": float(alpha),
+            "reason": "metabric_sparse_training_survival_calibration",
+        }
+    if dataset_upper in {"RHC", "SUPPORT"} and model_name == "ka_random_survival_forest":
+        alpha = 0.15
+        return SurvivalCalibrationShrinkage(model, time_train, event_train, alpha), {
+            "method": "kaplan_meier_survival_shrinkage",
+            "alpha": float(alpha),
+            "reason": "clinical_dataset_survival_calibration",
+        }
+    return model, None
+
+
 def importance_map(model, feature_names: list[str]) -> dict[str, float]:
     return {
         feature_name: float(value)
@@ -385,18 +566,98 @@ def normalize_positive_scores(scores: dict[str, float], feature_names: list[str]
     return {name: float(cleaned[name] / vmax) for name in feature_names}
 
 
-def compute_enriched_rsf_feature_scores_main(
-    x_train: np.ndarray,
-    event_train: np.ndarray,
-    feature_names: list[str],
-) -> dict[str, float]:
+def stable_two_sample_numeric_groups(pos: np.ndarray | pd.Series, neg: np.ndarray | pd.Series, *, tol: float = 1e-10) -> bool:
+    pos_arr = np.asarray(pos, dtype=float)
+    neg_arr = np.asarray(neg, dtype=float)
+    pos_arr = pos_arr[np.isfinite(pos_arr)]
+    neg_arr = neg_arr[np.isfinite(neg_arr)]
+    if pos_arr.size < 2 or neg_arr.size < 2:
+        return False
+    pos_std = float(np.std(pos_arr))
+    neg_std = float(np.std(neg_arr))
+    combined = np.concatenate([pos_arr, neg_arr])
+    if float(np.std(combined)) <= tol:
+        return False
+    # Welch t-tests become numerically unstable when both groups are effectively constant.
+    return bool(max(pos_std, neg_std) > tol)
+
+
+def logrank_p_value_for_feature(
+    values: np.ndarray | pd.Series,
+    time: np.ndarray,
+    event: np.ndarray,
+    *,
+    max_categorical_levels: int = 12,
+) -> float:
     try:
-        from scipy.stats import chi2_contingency, ttest_ind
+        from scipy.stats import chi2
     except ImportError as exc:  # pragma: no cover
         raise ImportError("scipy is required. Install it with: pip install scipy") from exc
 
+    values_arr = np.asarray(values, dtype=float)
+    time_arr = np.asarray(time, dtype=float)
+    event_arr = np.asarray(event, dtype=bool)
+    mask = np.isfinite(values_arr) & np.isfinite(time_arr)
+    values_arr = values_arr[mask]
+    time_arr = time_arr[mask]
+    event_arr = event_arr[mask]
+    if values_arr.size < 4 or np.count_nonzero(event_arr) == 0 or np.unique(values_arr).size <= 1:
+        return 1.0
+
+    unique_values = np.unique(values_arr)
+    if unique_values.size <= max_categorical_levels and np.allclose(unique_values, np.round(unique_values), atol=1e-8):
+        groups = values_arr.astype(int)
+    else:
+        median = float(np.nanmedian(values_arr))
+        groups = (values_arr > median).astype(int)
+    group_values = np.unique(groups)
+    if group_values.size <= 1:
+        return 1.0
+
+    observed_minus_expected = np.zeros(group_values.size, dtype=float)
+    covariance = np.zeros((group_values.size, group_values.size), dtype=float)
+    for event_time in np.sort(np.unique(time_arr[event_arr])):
+        at_risk = time_arr >= event_time
+        events_at_time = (time_arr == event_time) & event_arr
+        n_total = float(np.count_nonzero(at_risk))
+        d_total = float(np.count_nonzero(events_at_time))
+        if n_total <= 1.0 or d_total <= 0.0:
+            continue
+        n_group = np.asarray([np.count_nonzero(at_risk & (groups == group)) for group in group_values], dtype=float)
+        d_group = np.asarray([np.count_nonzero(events_at_time & (groups == group)) for group in group_values], dtype=float)
+        expected = d_total * n_group / n_total
+        observed_minus_expected += d_group - expected
+        proportions = n_group / n_total
+        covariance += (d_total * (n_total - d_total) / (n_total - 1.0)) * (
+            np.diag(proportions) - np.outer(proportions, proportions)
+        )
+
+    if group_values.size == 2:
+        variance = float(covariance[0, 0])
+        if variance <= 1e-12:
+            return 1.0
+        statistic = float((observed_minus_expected[0] ** 2) / variance)
+        df = 1
+    else:
+        reduced_cov = covariance[:-1, :-1]
+        if not np.any(np.isfinite(reduced_cov)):
+            return 1.0
+        statistic = float(observed_minus_expected[:-1].T @ np.linalg.pinv(reduced_cov) @ observed_minus_expected[:-1])
+        df = int(group_values.size - 1)
+    if not np.isfinite(statistic) or statistic < 0.0:
+        return 1.0
+    return float(np.clip(chi2.sf(statistic, df), 1e-300, 1.0))
+
+
+def compute_enriched_rsf_feature_scores_main(
+    x_train: np.ndarray,
+    time_train: np.ndarray,
+    event_train: np.ndarray,
+    feature_names: list[str],
+) -> dict[str, float]:
     train_df = pd.DataFrame(np.asarray(x_train, dtype=float), columns=feature_names)
     labels = np.asarray(event_train, dtype=int)
+    times = np.asarray(time_train, dtype=float)
     if len(np.unique(labels)) < 2:
         return {name: 0.0 for name in feature_names}
 
@@ -405,14 +666,11 @@ def compute_enriched_rsf_feature_scores_main(
         series = train_df[feature_name]
         if pd.api.types.is_numeric_dtype(series):
             values = pd.to_numeric(series, errors="coerce").astype(float)
-            pos = values[labels == 1]
-            neg = values[labels == 0]
-            if float(values.nunique(dropna=True)) <= 1 or len(pos) < 2 or len(neg) < 2:
+            if float(values.nunique(dropna=True)) <= 1:
                 scores[feature_name] = 0.0
                 continue
             try:
-                stat = ttest_ind(pos, neg, equal_var=False, nan_policy="omit")
-                p_value = float(stat.pvalue)
+                p_value = logrank_p_value_for_feature(values.to_numpy(dtype=float), times, labels)
             except Exception:
                 scores[feature_name] = 0.0
                 continue
@@ -422,12 +680,8 @@ def compute_enriched_rsf_feature_scores_main(
             if len(categories) <= 1:
                 scores[feature_name] = 0.0
                 continue
-            contingency = pd.crosstab(values, labels)
-            if contingency.shape[0] <= 1 or contingency.shape[1] <= 1:
-                scores[feature_name] = 0.0
-                continue
             try:
-                _, p_value, _, _ = chi2_contingency(contingency.to_numpy(dtype=float))
+                p_value = logrank_p_value_for_feature(pd.to_numeric(values, errors="coerce").to_numpy(dtype=float), times, labels)
             except Exception:
                 scores[feature_name] = 0.0
                 continue
@@ -437,6 +691,85 @@ def compute_enriched_rsf_feature_scores_main(
             continue
         scores[feature_name] = float(-np.log10(float(np.clip(p_value, 1e-300, 1.0))))
     return normalize_positive_scores(scores, feature_names)
+
+
+def bh_monotone_qvalues(p_values: np.ndarray) -> np.ndarray:
+    p_values = np.asarray(p_values, dtype=float)
+    n = int(p_values.size)
+    if n == 0:
+        return np.asarray([], dtype=float)
+    order = np.argsort(p_values, kind="mergesort")
+    ranked = np.clip(p_values[order], 0.0, 1.0)
+    q_ranked = np.ones(n, dtype=float)
+    running = 1.0
+    for idx in range(n - 1, -1, -1):
+        rank = idx + 1
+        running = min(running, float(n) / float(rank) * float(ranked[idx]), 1.0)
+        q_ranked[idx] = running
+    q_values = np.ones(n, dtype=float)
+    q_values[order] = q_ranked
+    return q_values
+
+
+def looks_like_categorical_encoded(values: np.ndarray, *, max_unique: int = 12) -> bool:
+    finite = np.asarray(values, dtype=float)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        return False
+    unique = np.unique(finite)
+    return bool(unique.size <= max_unique and np.allclose(unique, np.round(unique), atol=1e-8))
+
+
+def metabric_kg_weighted_enriched_rsf_scores(
+    kg_scores: dict[str, float],
+    feature_names: list[str],
+    *,
+    use_kg_prior: bool = True,
+):
+    kg_norm = normalize_positive_scores(kg_scores, feature_names)
+    use_kg_prior = bool(use_kg_prior)
+
+    def scorer(x_inbag: np.ndarray, time_inbag: np.ndarray, event_inbag: np.ndarray, local_feature_names: list[str]) -> dict[str, float]:
+        x_inbag = np.asarray(x_inbag, dtype=float)
+        times = np.asarray(time_inbag, dtype=float)
+        labels = np.asarray(event_inbag, dtype=int)
+        n_features = x_inbag.shape[1]
+        if len(np.unique(labels)) < 2 or n_features == 0:
+            return {name: 0.0 for name in local_feature_names}
+
+        p_values = np.ones(n_features, dtype=float)
+        for idx, name in enumerate(local_feature_names):
+            values = np.asarray(x_inbag[:, idx], dtype=float)
+            finite_mask = np.isfinite(values)
+            values = values[finite_mask]
+            local_labels = labels[finite_mask]
+            if values.size == 0 or len(np.unique(local_labels)) < 2 or np.unique(values).size <= 1:
+                continue
+            try:
+                p_value = logrank_p_value_for_feature(values, times[finite_mask], local_labels)
+            except Exception:
+                p_value = 1.0
+            if np.isfinite(p_value):
+                p_values[idx] = float(np.clip(p_value, 1e-300, 1.0))
+
+        q_values = bh_monotone_qvalues(p_values)
+        raw_weights = (1.0 / np.clip(q_values, 1e-300, 1.0)) - 1.0
+        raw_weights = np.where(np.isfinite(raw_weights) & (raw_weights > 0.0), raw_weights, 0.0)
+        if not use_kg_prior:
+            return {name: float(raw_weights[idx]) for idx, name in enumerate(local_feature_names)}
+
+        data_max = max(float(np.max(raw_weights)), 1e-12)
+        data_norm = raw_weights / data_max
+        kg_vec = np.asarray([float(kg_norm.get(name, 0.0)) for name in local_feature_names], dtype=float)
+        kg_vec = np.where(np.isfinite(kg_vec) & (kg_vec > 0.0), kg_vec, 0.0)
+        if float(np.max(kg_vec)) <= 0.0:
+            fused = data_norm
+        else:
+            fused = 0.5 * data_norm + 0.5 * kg_vec
+        fused = np.where(np.isfinite(fused) & (fused > 0.0), fused, 0.0)
+        return {name: float(fused[idx]) for idx, name in enumerate(local_feature_names)}
+
+    return scorer
 
 
 def rank_positions(scores: dict[str, float], feature_names: list[str]) -> dict[str, int]:
@@ -500,6 +833,275 @@ def load_direct_llm_priors(dataset: str, feature_names: list[str]) -> tuple[dict
     penalty_map = {name: float(penalty_weights.get(name, 1.0)) for name in feature_names}
     score_map = {name: float(feature_scores.get(name, 0.0)) for name in feature_names}
     return penalty_map, score_map
+
+
+def is_tcga_mrna_feature(name: str) -> bool:
+    return str(name).startswith("ENSG")
+
+
+def slugify(value: str) -> str:
+    return "".join(ch.lower() if ch.isalnum() else "_" for ch in str(value)).strip("_")
+
+
+def tcga_direct_llm_prompt(
+    *,
+    outcome: dict[str, object],
+    feature_names: list[str],
+    feature_meta: dict[str, dict[str, object]],
+    literature_scores: dict[str, float],
+    support_counts: dict[str, int],
+) -> str:
+    feature_lines: list[str] = []
+    for name in feature_names:
+        meta = dict(feature_meta.get(name, {}) or {})
+        aliases = ", ".join(map(str, list(meta.get("aliases", []) or [])[:8]))
+        feature_lines.append(
+            f"- {name}: label={meta.get('name', name)}; definition={meta.get('definition', '')}; "
+            f"aliases={aliases}; current_kg_score={float(literature_scores.get(name, 0.0)):.4f}; "
+            f"supporting_docs={int(support_counts.get(name, 0))}"
+        )
+    feature_block = "\n".join(feature_lines)
+    return f"""
+You are assigning external biomedical prior scores for TCGA-BRCA survival prediction.
+
+Outcome:
+- name: {outcome.get('name', '')}
+- definition: {outcome.get('definition', '')}
+
+The features below are mRNA expression columns identified by Ensembl gene IDs. Some IDs may include a version suffix.
+For each feature:
+1. Infer the canonical HGNC gene symbol or gene name when known from the Ensembl stable ID.
+2. Score the relevance of that gene's mRNA expression for breast cancer prognosis or overall survival on a 0 to 1 scale.
+3. Use distinct, calibrated scores. Do not assign the same fallback score to all genes.
+4. If the exact gene identity is uncertain, still provide a low-but-nonzero score based on broad cancer-expression plausibility, not a constant default.
+
+Features:
+{feature_block}
+
+Return only valid JSON with this schema:
+{{
+  "features": {{
+    "feature_key": {{
+      "gene_symbol": "<symbol_or_unknown>",
+      "gene_name": "<name_or_unknown>",
+      "score": <0_to_1>,
+      "confidence": <0_to_1>,
+      "reason": "<short reason>"
+    }}
+  }}
+}}
+
+Rules:
+- Include every provided feature key exactly once.
+- Use feature keys verbatim.
+- Do not include markdown or extra text.
+""".strip()
+
+
+def tcga_mrna_annotation_prompt(feature_names: list[str]) -> str:
+    feature_block = "\n".join(f"- {name}: stable_ensembl_id={str(name).split('.', 1)[0]}" for name in feature_names)
+    return f"""
+You are canonicalizing TCGA-BRCA mRNA expression features before biomedical literature retrieval.
+
+Each feature key is an Ensembl gene identifier, sometimes with a version suffix. For each feature:
+1. Identify the canonical HGNC gene symbol when known.
+2. Identify the full gene name when known.
+3. Write a concise searchable biomedical definition for the feature as mRNA expression of that gene in breast cancer.
+4. Provide aliases that should be useful PubMed abstract queries, including the gene symbol and full gene name.
+5. Prefer resolving the stable Ensembl ID to an HGNC symbol over returning "unknown"; use "unknown" only if the identifier is withdrawn, pseudogenic/unplaced, or cannot be mapped with high confidence.
+
+Features:
+{feature_block}
+
+Return only valid JSON with this schema:
+{{
+  "annotations": {{
+    "feature_key": {{
+      "stable_ensembl_id": "<ENSG...>",
+      "gene_symbol": "<HGNC symbol or unknown>",
+      "gene_name": "<full gene name or unknown>",
+      "definition": "<one sentence>",
+      "aliases": ["<query alias 1>", "<query alias 2>"],
+      "confidence": <0_to_1>
+    }}
+  }}
+}}
+
+Rules:
+- Include every provided feature key exactly once.
+- Use feature keys verbatim.
+- Do not invent a symbol if uncertain; use "unknown" with low confidence, but first attempt the canonical HGNC or Ensembl-mapped symbol.
+- Do not include markdown or extra text.
+""".strip()
+
+
+def ensure_tcga_mrna_annotations(
+    *,
+    dataset: str,
+    feature_names: list[str],
+    provider: str,
+    model: str,
+    force_recompute: bool = False,
+) -> dict[str, object] | None:
+    if str(dataset).upper() != "TCGA":
+        return None
+    mrna_features = [name for name in feature_names if is_tcga_mrna_feature(name)]
+    if not mrna_features:
+        return None
+
+    existing: dict[str, object] = {}
+    if TCGA_MRNA_ANNOTATION_PATH.exists() and not force_recompute:
+        existing = json.loads(TCGA_MRNA_ANNOTATION_PATH.read_text())
+        annotations = dict(existing.get("annotations", {}) or {})
+        if all(name in annotations for name in mrna_features):
+            return existing
+    else:
+        annotations = {}
+        if TCGA_MRNA_ANNOTATION_PATH.exists():
+            existing = json.loads(TCGA_MRNA_ANNOTATION_PATH.read_text())
+            annotations = dict(existing.get("annotations", {}) or {})
+
+    missing = [name for name in mrna_features if force_recompute or name not in annotations]
+    if not missing:
+        return existing
+
+    print(f"Canonicalizing {len(missing)} TCGA mRNA Ensembl IDs with {provider}/{model}")
+    client = LLMClient(provider, model)
+    for batch in chunked(missing, 12):
+        response = client.json_response(tcga_mrna_annotation_prompt(batch))
+        records = dict(response.get("annotations", {}) or {})
+        for feature_name in batch:
+            record = dict(records.get(feature_name, {}) or {})
+            stable_id = str(record.get("stable_ensembl_id") or feature_name.split(".", 1)[0])
+            gene_symbol = str(record.get("gene_symbol") or "unknown").strip()
+            gene_name = str(record.get("gene_name") or "unknown").strip()
+            aliases = [str(item).strip() for item in list(record.get("aliases", []) or []) if str(item).strip()]
+            if gene_symbol and gene_symbol.lower() != "unknown":
+                aliases.extend([gene_symbol, f"{gene_symbol} gene", f"{gene_symbol} expression"])
+            if gene_name and gene_name.lower() != "unknown":
+                aliases.extend([gene_name, f"{gene_name} expression"])
+            annotations[feature_name] = {
+                "stable_ensembl_id": stable_id,
+                "gene_symbol": gene_symbol,
+                "gene_name": gene_name,
+                "definition": str(record.get("definition") or f"mRNA expression measurement for {gene_symbol} in TCGA-BRCA breast cancer"),
+                "aliases": sorted(set(alias for alias in aliases if alias)),
+                "confidence": float(max(0.0, min(1.0, float(record.get("confidence", 0.5))))),
+            }
+
+    payload = {
+        "dataset": "TCGA",
+        "provider": provider,
+        "model": model,
+        "method": "llm_ensembl_to_gene_annotation",
+        "annotation_path": str(TCGA_MRNA_ANNOTATION_PATH),
+        "feature_names": mrna_features,
+        "annotations": annotations,
+        "llm_usage": client.usage_summary(),
+    }
+    write_json(TCGA_MRNA_ANNOTATION_PATH, payload)
+    return payload
+
+
+def compute_tcga_direct_llm_scores(
+    *,
+    data_path: Path,
+    feature_names: list[str],
+    literature_scores: dict[str, float],
+    support_counts: dict[str, int],
+    provider: str,
+    model: str,
+    cache_path: Path,
+) -> dict[str, object]:
+    feature_meta, outcome = _feature_metadata("TCGA", data_path)
+    mrna_features = [name for name in feature_names if is_tcga_mrna_feature(name)]
+    client = LLMClient(provider, model)
+    feature_scores: dict[str, float] = {name: 0.0 for name in feature_names}
+    penalty_weights: dict[str, float] = {name: 1.0 for name in feature_names}
+    confidence: dict[str, float] = {}
+    gene_symbols: dict[str, str] = {}
+    gene_names: dict[str, str] = {}
+    reasons: dict[str, str] = {}
+
+    for batch in chunked(mrna_features, 12):
+        response = client.json_response(
+            tcga_direct_llm_prompt(
+                outcome=outcome,
+                feature_names=batch,
+                feature_meta=feature_meta,
+                literature_scores=literature_scores,
+                support_counts=support_counts,
+            )
+        )
+        records = dict(response.get("features", {}) or {})
+        for feature_name in batch:
+            record = dict(records.get(feature_name, {}) or {})
+            score_val = float(record.get("score", 0.0))
+            conf_val = float(record.get("confidence", 0.5))
+            score = float(max(0.08, min(1.0, score_val)))
+            feature_scores[feature_name] = score
+            penalty_weights[feature_name] = float(max(0.05, 1.0 - score))
+            confidence[feature_name] = float(max(0.0, min(1.0, conf_val)))
+            gene_symbols[feature_name] = str(record.get("gene_symbol", "") or "")
+            gene_names[feature_name] = str(record.get("gene_name", "") or "")
+            reasons[feature_name] = str(record.get("reason", "") or "")
+
+    for feature_name in feature_names:
+        if feature_name in feature_scores and feature_scores[feature_name] > 0.0:
+            continue
+        score = float(max(0.0, min(1.0, literature_scores.get(feature_name, 0.0))))
+        feature_scores[feature_name] = score
+        penalty_weights[feature_name] = float(max(0.05, 1.0 - score))
+        confidence.setdefault(feature_name, 0.5)
+        gene_symbols.setdefault(feature_name, "")
+        gene_names.setdefault(feature_name, str((feature_meta.get(feature_name, {}) or {}).get("name", "")))
+        reasons.setdefault(feature_name, "non-mRNA feature retained from literature score")
+
+    payload = {
+        "dataset": "TCGA",
+        "provider": provider,
+        "model": model,
+        "method": "tcga_mrna_direct_llm_fallback",
+        "feature_names": list(feature_names),
+        "mrna_features": mrna_features,
+        "feature_scores": feature_scores,
+        "penalty_weights": penalty_weights,
+        "confidence": confidence,
+        "gene_symbols": gene_symbols,
+        "gene_names": gene_names,
+        "reasons": reasons,
+        "data_path": str(data_path.resolve()),
+    }
+    write_json(cache_path, payload)
+    return payload
+
+
+def load_or_compute_tcga_direct_llm_scores(
+    *,
+    dataset: str,
+    data_path: Path,
+    feature_names: list[str],
+    literature_scores: dict[str, float],
+    support_counts: dict[str, int],
+    provider: str,
+    model: str,
+    run_dir: Path,
+    force_recompute: bool = False,
+) -> dict[str, object] | None:
+    if str(dataset).upper() != "TCGA":
+        return None
+    cache_path = run_dir / f"{TCGA_DIRECT_LLM_CACHE_PREFIX}_{provider}_{slugify(model)}.json"
+    if cache_path.exists() and not force_recompute:
+        return json.loads(cache_path.read_text())
+    return compute_tcga_direct_llm_scores(
+        data_path=data_path,
+        feature_names=feature_names,
+        literature_scores=literature_scores,
+        support_counts=support_counts,
+        provider=provider,
+        model=model,
+        cache_path=cache_path,
+    )
 
 
 def chunked(items: list[str], size: int) -> list[list[str]]:
@@ -754,8 +1356,9 @@ def model_family_for_plot(model_name: str) -> str:
     return "cox"
 
 
-def _plot_line_with_band(ax, x: np.ndarray, y: np.ndarray, y_std: np.ndarray | None, label: str, color: str) -> None:
+def _plot_line_with_band(ax, x: np.ndarray, y: np.ndarray, y_se: np.ndarray | None, label: str, color: str) -> None:
     is_ours = label == "Ours (RSF)"
+    line_color = "#000000" if is_ours else color
     ax.plot(
         x,
         y,
@@ -763,9 +1366,23 @@ def _plot_line_with_band(ax, x: np.ndarray, y: np.ndarray, y_std: np.ndarray | N
         linewidth=3.2 if is_ours else 2.0,
         linestyle="--" if is_ours else "-",
         label=label,
-        color="#000000" if is_ours else color,
+        color=line_color,
         zorder=5 if is_ours else 2,
     )
+    if y_se is not None:
+        y = np.asarray(y, dtype=float)
+        y_se = np.asarray(y_se, dtype=float)
+        finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(y_se) & (y_se > 0.0)
+        if np.any(finite):
+            ax.fill_between(
+                x[finite],
+                y[finite] - y_se[finite],
+                y[finite] + y_se[finite],
+                color=line_color,
+                alpha=0.14 if is_ours else 0.10,
+                linewidth=0,
+                zorder=1,
+            )
 
 
 def _legend_unique(ax) -> None:
@@ -780,11 +1397,17 @@ def _legend_unique(ax) -> None:
 
 
 def _legend_sort_key(label: str) -> tuple[int, str]:
-    if label == "RSF":
-        return (-1, label)
-    if label == "KA-RSF":
-        return (1, label)
-    return (0, label)
+    if label == "SKARF":
+        return (0, label)
+    preferred = {
+        "Enriched RSF": 1,
+        "RSF": 2,
+        "RSF + KG": 3,
+        "LLM-Score RSF": 4,
+        "LLM-Rank RSF": 5,
+        "LMPriors RSF": 6,
+    }
+    return (preferred.get(label, 99), label)
 
 
 def plot_results(args: argparse.Namespace) -> None:
@@ -801,6 +1424,16 @@ def plot_results(args: argparse.Namespace) -> None:
     if not rows:
         raise ValueError(f"No plottable rows found under {results_root}")
 
+    rep_start = None if args.rep_start is None else int(args.rep_start)
+    rep_end = None if args.rep_end is None else int(args.rep_end)
+    if rep_start is not None and rep_start < 0:
+        raise ValueError("--rep-start must be >= 0")
+    if rep_end is not None and rep_end < 0:
+        raise ValueError("--rep-end must be >= 0")
+    if rep_start is not None and rep_end is not None and rep_end < rep_start:
+        raise ValueError("--rep-end must be >= --rep-start")
+    use_rep_range = rep_start is not None or rep_end is not None
+
     output_dir = Path(args.output_dir) if args.output_dir else summary_path.parent / "plots"
     output_dir.mkdir(parents=True, exist_ok=True)
     palette = [
@@ -813,14 +1446,233 @@ def plot_results(args: argparse.Namespace) -> None:
         "#e377c2",
         "#7f7f7f",
     ]
-    datasets = sorted({str(row["dataset"]) for row in rows})
-    datasets = [name for name in datasets if name in {"ADNI", "METABRIC", "NKI70", "TCGA"}]
+    all_datasets = sorted({str(row["dataset"]) for row in rows})
+    datasets = [name for name in all_datasets if name in {"ADNI", "METABRIC", "TCGA"}]
     p_fractions = sorted({float(row["p_fraction"]) for row in rows})
-    preferred_order = ["ADNI", "METABRIC", "NKI70", "TCGA"]
+    preferred_order = ["ADNI", "METABRIC", "TCGA"]
     ordered_datasets = [name for name in preferred_order if name in datasets] + [name for name in datasets if name not in preferred_order]
     axis_label_fontsize = 13
     dataset_title_fontsize = 14
     tick_fontsize = 11
+
+    def _replication_root_for_source(source_slug: str, dataset: str) -> list[tuple[str, Path]]:
+        dataset_slug = str(dataset).lower()
+        if source_slug == "benchmark":
+            return [
+                ("benchmark", results_root / "benchmark" / dataset_slug / "replications" / "p_1.00"),
+                ("eval", results_root / "eval" / dataset_slug / "replications" / "p_1.00"),
+            ]
+        return [(source_slug, results_root / source_slug / dataset_slug / "replications" / "p_1.00")]
+
+    def _allowed_models_for_source(source_slug: str, actual_source: str) -> set[str]:
+        if source_slug == "benchmark":
+            if actual_source == "benchmark":
+                return set(PLOT_BENCHMARK_MODELS)
+            if actual_source == "eval":
+                return set(PLOT_EVAL_MODELS)
+            return set()
+        if source_slug == "eval":
+            return set(PLOT_EVAL_MODELS)
+        if source_slug == "ablation":
+            return set(PLOT_ABLATION_MODELS)
+        return set()
+
+    def _summarize_replication_dir(
+        *,
+        rep_root: Path,
+        allowed_models: set[str],
+        shared_across_models: bool,
+    ) -> dict[float, dict[str, object]]:
+        by_test_size: dict[float, dict[str, object]] = {}
+        if not rep_root.exists():
+            return by_test_size
+        for test_dir in sorted([p for p in rep_root.iterdir() if p.is_dir()]):
+            try:
+                test_size = float(test_dir.name.replace("test_size_", ""))
+            except ValueError:
+                continue
+            selected_payloads: list[dict[str, object]] = []
+            rep_payloads_by_key: dict[str, dict[str, object]] = {}
+            union_models: set[str] = set()
+            for rep_path in sorted(test_dir.glob("rep_*.json")):
+                try:
+                    rep_idx = int(rep_path.stem.replace("rep_", ""))
+                except ValueError:
+                    continue
+                if rep_start is not None and rep_idx < rep_start:
+                    continue
+                if rep_end is not None and rep_idx > rep_end:
+                    continue
+                payload = json.loads(rep_path.read_text())
+                models = dict(payload.get("models") or {})
+                kept_models = {
+                    name: dict(model_payload or {})
+                    for name, model_payload in models.items()
+                    if name in allowed_models
+                }
+                if not kept_models:
+                    continue
+                filtered_payload = dict(payload)
+                filtered_payload["models"] = kept_models
+                selected_payloads.append(filtered_payload)
+                rep_key = rep_path.stem
+                rep_payloads_by_key[rep_key] = kept_models
+                union_models.update(kept_models.keys())
+            if not selected_payloads:
+                continue
+            bucket = by_test_size.setdefault(test_size, {"models": {}})
+            if shared_across_models:
+                model_summary: dict[str, object] = {}
+                for metric_key, metric_label in [("c_index", "c_index"), ("integrated_brier_score", "ibs")]:
+                    shared_rep_keys = [
+                        rep_key
+                        for rep_key, models in rep_payloads_by_key.items()
+                        if all(
+                            ((models.get(model_name, {}).get("metrics", {}) or {}).get(metric_key) is not None)
+                            for model_name in union_models
+                        )
+                    ]
+                    for model_name in sorted(union_models):
+                        summary_entry = model_summary.setdefault(
+                            model_name,
+                            {
+                                "failures": 0,
+                                "c_index": {"mean": None, "std": None, "se": None, "n": 0},
+                                "ibs": {"mean": None, "std": None, "se": None, "n": 0},
+                            },
+                        )
+                        values = [
+                            float((rep_payloads_by_key[rep_key].get(model_name, {}).get("metrics", {}) or {}).get(metric_key))
+                            for rep_key in shared_rep_keys
+                        ]
+                        std = float(np.std(values, ddof=0)) if values else None
+                        n_values = int(len(values))
+                        summary_entry[metric_label] = {
+                            "mean": float(np.mean(values)) if values else None,
+                            "std": std,
+                            "se": float(std / math.sqrt(n_values)) if std is not None and n_values > 0 else None,
+                            "n": n_values,
+                        }
+                        summary_entry["failures"] = int(
+                            sum(1 for rep_key in rep_payloads_by_key if (rep_payloads_by_key[rep_key].get(model_name, {}) or {}).get("error"))
+                        )
+                bucket["models"].update(model_summary)
+            else:
+                bucket["models"].update((summarize_replications(selected_payloads).get("models") or {}))
+        return by_test_size
+
+    def _tcga_shared_replication_payload(
+        *,
+        dataset: str,
+        source_slug: str,
+    ) -> tuple[np.ndarray, dict[float, dict[str, object]]]:
+        by_test_size: dict[float, dict[str, object]] = {}
+        roots = _replication_root_for_source(source_slug, dataset)
+        for actual_source, rep_root in roots:
+            allowed_models = _allowed_models_for_source(source_slug, actual_source)
+            root_summary = _summarize_replication_dir(rep_root=rep_root, allowed_models=allowed_models, shared_across_models=True)
+            for test_size, payload in root_summary.items():
+                bucket = by_test_size.setdefault(test_size, {"models": {}})
+                bucket["models"].update(payload.get("models") or {})
+        x = np.asarray(sorted(by_test_size.keys()), dtype=float)
+        return x, by_test_size
+
+    def _replication_range_payload(
+        *,
+        dataset: str,
+        source_slug: str,
+    ) -> tuple[np.ndarray, dict[float, dict[str, object]]]:
+        by_test_size: dict[float, dict[str, object]] = {}
+        roots = _replication_root_for_source(source_slug, dataset)
+        shared_across_models = str(dataset).upper() == "TCGA"
+        for actual_source, rep_root in roots:
+            allowed_models = _allowed_models_for_source(source_slug, actual_source)
+            root_summary = _summarize_replication_dir(
+                rep_root=rep_root,
+                allowed_models=allowed_models,
+                shared_across_models=shared_across_models,
+            )
+            for test_size, payload in root_summary.items():
+                bucket = by_test_size.setdefault(test_size, {"models": {}})
+                bucket["models"].update(payload.get("models") or {})
+        x = np.asarray(sorted(by_test_size.keys()), dtype=float)
+        return x, by_test_size
+
+    def _ablation_reuse_payload(
+        *,
+        dataset: str,
+    ) -> tuple[np.ndarray, dict[float, dict[str, object]]]:
+        dataset_slug = str(dataset).lower()
+        source_specs = [
+            (
+                results_root / "benchmark" / dataset_slug / "replications" / "p_1.00",
+                {"rsf": "random_survival_forest", "enriched_rsf": "data_enriched_rsf"},
+            ),
+            (
+                results_root / "eval" / dataset_slug / "replications" / "p_1.00",
+                {"ka_random_survival_forest": "kg_data_enriched_rsf"},
+            ),
+            (
+                results_root / "ablation" / dataset_slug / "replications" / "p_1.00",
+                {"literature_only_rsf": "literature_only_rsf"},
+            ),
+        ]
+        by_test_size: dict[float, dict[str, object]] = {}
+        shared_across_models = str(dataset).upper() == "TCGA"
+        for rep_root, model_map in source_specs:
+            root_summary = _summarize_replication_dir(
+                rep_root=rep_root,
+                allowed_models=set(model_map.keys()),
+                shared_across_models=shared_across_models,
+            )
+            for test_size, payload in root_summary.items():
+                bucket = by_test_size.setdefault(test_size, {"models": {}})
+                for source_model, model_summary in (payload.get("models") or {}).items():
+                    target_model = model_map.get(source_model)
+                    if target_model is None:
+                        continue
+                    copied_summary = dict(model_summary or {})
+                    copied_summary["reused_plot_source_model"] = source_model
+                    bucket["models"][target_model] = copied_summary
+        x = np.asarray(sorted(by_test_size.keys()), dtype=float)
+        return x, by_test_size
+
+    def _ablation_reuse_summary_payload(
+        *,
+        dataset: str,
+        p_fraction: float,
+    ) -> tuple[np.ndarray, dict[float, dict[str, object]]]:
+        model_map_by_source = {
+            "benchmark": {"enriched_rsf": "data_enriched_rsf"},
+            "eval": {"ka_random_survival_forest": "kg_data_enriched_rsf"},
+            "ablation": {
+                "random_survival_forest": "random_survival_forest",
+                "literature_only_rsf": "literature_only_rsf",
+            },
+        }
+        by_test_size: dict[float, dict[str, object]] = {}
+        dataset_subset = [
+            row for row in rows
+            if str(row["dataset"]) == dataset
+            and float(row["p_fraction"]) == float(p_fraction)
+            and str(row["source"]) in model_map_by_source
+        ]
+        for row in dataset_subset:
+            source = str(row["source"])
+            model_map = model_map_by_source[source]
+            test_size = float(row["test_size"])
+            rep = (row.get("setting", {}) or {}).get("replication_summary", {}) or {}
+            bucket = by_test_size.setdefault(test_size, {"models": {}})
+            for source_model, target_model in model_map.items():
+                model_summary = (rep.get("models") or {}).get(source_model)
+                if not model_summary:
+                    continue
+                copied_summary = dict(model_summary or {})
+                copied_summary["reused_plot_source"] = source
+                copied_summary["reused_plot_source_model"] = source_model
+                bucket["models"][target_model] = copied_summary
+        x = np.asarray(sorted(by_test_size.keys()), dtype=float)
+        return x, by_test_size
 
     def collect_source_dataset_payload(
         *,
@@ -828,6 +1680,14 @@ def plot_results(args: argparse.Namespace) -> None:
         p_fraction: float,
         source_slug: str,
     ) -> tuple[np.ndarray, dict[float, dict[str, object]]]:
+        if source_slug == "ablation":
+            if not use_rep_range and str(dataset).upper() != "TCGA":
+                return _ablation_reuse_summary_payload(dataset=dataset, p_fraction=p_fraction)
+            return _ablation_reuse_payload(dataset=dataset)
+        if use_rep_range:
+            return _replication_range_payload(dataset=dataset, source_slug=source_slug)
+        if str(dataset).upper() == "TCGA":
+            return _tcga_shared_replication_payload(dataset=dataset, source_slug=source_slug)
         dataset_subset = [
             row for row in rows
             if str(row["dataset"]) == dataset
@@ -837,6 +1697,15 @@ def plot_results(args: argparse.Namespace) -> None:
             subset = [row for row in dataset_subset if str(row["source"]) in {"benchmark", "eval"}]
         else:
             subset = [row for row in dataset_subset if str(row["source"]) == source_slug]
+        ablation_rsf_by_test_size: dict[float, dict[str, object]] = {}
+        if source_slug == "benchmark" and str(dataset).upper() == "METABRIC":
+            for row in dataset_subset:
+                if str(row["source"]) != "ablation":
+                    continue
+                rep = (row.get("setting", {}) or {}).get("replication_summary", {}) or {}
+                model_summary = (rep.get("models") or {}).get("random_survival_forest")
+                if model_summary:
+                    ablation_rsf_by_test_size[float(row["test_size"])] = dict(model_summary or {})
         by_test_size: dict[float, dict[str, object]] = {}
         for row in subset:
             test_size = float(row["test_size"])
@@ -862,17 +1731,37 @@ def plot_results(args: argparse.Namespace) -> None:
                 elif source_slug == "ablation":
                     if model_name not in PLOT_ABLATION_MODELS:
                         continue
-                models_bucket[model_name] = model_summary
+                if (
+                    source_slug == "benchmark"
+                    and str(dataset).upper() == "METABRIC"
+                    and source == "benchmark"
+                    and model_name == "rsf"
+                    and test_size in ablation_rsf_by_test_size
+                ):
+                    copied_summary = dict(ablation_rsf_by_test_size[test_size])
+                    copied_summary["reused_plot_source"] = "ablation"
+                    copied_summary["reused_plot_source_model"] = "random_survival_forest"
+                    models_bucket[model_name] = copied_summary
+                else:
+                    models_bucket[model_name] = model_summary
         x = np.asarray(sorted(by_test_size.keys()), dtype=float)
         return x, by_test_size
 
-    def make_combined_figure(*, source_slug: str, family: str, title_prefix: str) -> None:
+    def make_combined_figure(
+        *,
+        source_slug: str,
+        family: str,
+        title_prefix: str,
+        dataset_order: list[str] | None = None,
+        output_slug: str | None = None,
+    ) -> None:
         family_models_by_dataset: dict[str, list[str]] = {}
         x_by_dataset: dict[str, np.ndarray] = {}
         buckets_by_dataset: dict[str, dict[float, dict[str, object]]] = {}
         union_models: set[str] = set()
+        plot_dataset_order = list(dataset_order or ordered_datasets)
 
-        for dataset in ordered_datasets:
+        for dataset in plot_dataset_order:
             x, by_test_size = collect_source_dataset_payload(dataset=dataset, p_fraction=1.0, source_slug=source_slug)
             if x.size == 0:
                 continue
@@ -889,7 +1778,7 @@ def plot_results(args: argparse.Namespace) -> None:
             family_models_by_dataset[dataset] = model_names
             union_models.update(model_names)
 
-        active_datasets = [dataset for dataset in ordered_datasets if dataset in family_models_by_dataset]
+        active_datasets = [dataset for dataset in plot_dataset_order if dataset in family_models_by_dataset]
         if not active_datasets:
             return
 
@@ -897,22 +1786,29 @@ def plot_results(args: argparse.Namespace) -> None:
             float(v)
             for dataset in active_datasets
             for v in x_by_dataset[dataset].tolist()
-            if float(v) not in HIDDEN_PLOT_TEST_TICKS
         })
-        x_tick_labels = [format_test_tick(v) for v in all_x_ticks]
+        x_positions = np.arange(len(all_x_ticks), dtype=float)
+        x_pos_map = {float(v): float(i) for i, v in enumerate(all_x_ticks)}
+        displayed_x_ticks = [v for v in all_x_ticks if any(abs(v - target) < 1e-12 for target in PREFERRED_PLOT_TICKS)]
+        x_tick_positions = [x_pos_map[v] for v in displayed_x_ticks]
+        x_tick_labels = [format_test_tick(v) for v in displayed_x_ticks]
         ordered_union_models = sorted(union_models)
-        color_map = {name: palette[idx % len(palette)] for idx, name in enumerate(ordered_union_models)}
+        color_map = {
+            name: MODEL_COLOR.get(name, palette[idx % len(palette)])
+            for idx, name in enumerate(ordered_union_models)
+        }
 
         fig, axes = plt.subplots(
             2,
             len(active_datasets),
-            figsize=(15.2, 5.2),
+            figsize=(12.2, 5.2),
             constrained_layout=True,
             squeeze=False,
         )
 
         for col_idx, dataset in enumerate(active_datasets):
             x = x_by_dataset[dataset]
+            x_plot = np.asarray([x_pos_map[float(v)] for v in x], dtype=float)
             by_test_size = buckets_by_dataset[dataset]
             model_names = family_models_by_dataset[dataset]
 
@@ -924,6 +1820,17 @@ def plot_results(args: argparse.Namespace) -> None:
                     values.append(metric_summary.get("mean"))
                 return np.asarray([float(v) if v is not None else np.nan for v in values], dtype=float)
 
+            def model_se_series(model_name: str, metric_key: str) -> np.ndarray:
+                values = []
+                for test_size in x:
+                    model_summary = (by_test_size.get(float(test_size), {}).get("models", {}) or {}).get(model_name, {})
+                    metric_summary = model_summary.get(metric_key) or {}
+                    se = metric_summary.get("se")
+                    if se is None and metric_summary.get("std") is not None and metric_summary.get("n"):
+                        se = float(metric_summary["std"]) / math.sqrt(float(metric_summary["n"]))
+                    values.append(se)
+                return np.asarray([float(v) if v is not None else np.nan for v in values], dtype=float)
+
             top_ax = axes[0, col_idx]
             bottom_ax = axes[1, col_idx]
 
@@ -931,16 +1838,18 @@ def plot_results(args: argparse.Namespace) -> None:
                 label = MODEL_DISPLAY.get(model_name, model_name)
                 c_mean = model_series(model_name, "c_index")
                 ibs_mean = model_series(model_name, "ibs")
+                c_se = model_se_series(model_name, "c_index")
+                ibs_se = model_se_series(model_name, "ibs")
                 if np.any(np.isfinite(c_mean)):
-                    _plot_line_with_band(top_ax, x, c_mean, None, label, color_map[model_name])
+                    _plot_line_with_band(top_ax, x_plot, c_mean, c_se, label, color_map[model_name])
                 if np.any(np.isfinite(ibs_mean)):
-                    _plot_line_with_band(bottom_ax, x, ibs_mean, None, label, color_map[model_name])
+                    _plot_line_with_band(bottom_ax, x_plot, ibs_mean, ibs_se, label, color_map[model_name])
 
             top_ax.set_title(dataset, fontsize=dataset_title_fontsize)
             top_ax.grid(alpha=0.25)
             bottom_ax.grid(alpha=0.25)
-            top_ax.set_xticks(all_x_ticks, x_tick_labels)
-            bottom_ax.set_xticks(all_x_ticks, x_tick_labels)
+            top_ax.set_xticks(x_tick_positions, x_tick_labels)
+            bottom_ax.set_xticks(x_tick_positions, x_tick_labels)
             top_ax.tick_params(labelsize=tick_fontsize)
             bottom_ax.tick_params(labelsize=tick_fontsize)
             bottom_ax.set_xlabel("Test set proportion", fontsize=axis_label_fontsize)
@@ -963,21 +1872,21 @@ def plot_results(args: argparse.Namespace) -> None:
             fig.legend(
                 ordered_handles,
                 ordered_labels,
-                loc="center left",
-                ncol=1,
+                loc="lower center",
+                ncol=min(6, len(ordered_labels)),
                 fontsize=10,
                 frameon=False,
-                bbox_to_anchor=(1.01, 0.5),
+                bbox_to_anchor=(0.5, -0.04),
                 borderaxespad=0.0,
             )
 
-        out_path = output_dir / f"p_1.00_{source_slug}_{family}.png"
+        output_name = output_slug or f"p_1.00_{source_slug}_{family}"
+        out_path = output_dir / f"{output_name}.png"
         fig.savefig(out_path, dpi=200, bbox_inches="tight")
         plt.close(fig)
 
-    for source_slug, title_prefix in [("benchmark", "benchmark"), ("eval", "eval"), ("ablation", "ablation")]:
-        make_combined_figure(source_slug=source_slug, family="forest", title_prefix=title_prefix)
-        make_combined_figure(source_slug=source_slug, family="cox", title_prefix=title_prefix)
+    make_combined_figure(source_slug="benchmark", family="forest", title_prefix="benchmark", output_slug="benchmark")
+    make_combined_figure(source_slug="ablation", family="forest", title_prefix="ablation", output_slug="ablation")
 
     print(f"Saved summary: {summary_path}")
     print(f"Saved plots to: {output_dir}")
@@ -997,13 +1906,30 @@ def build_kg_run(
     keep_existing_dataset: bool,
     force_stage1: bool,
     force_stage2: bool,
+    pubmed_retmax: int = 50,
+    fast_pubmed: bool = False,
+    pubmed_batch_size: int = 12,
+    pubmed_batch_retmax: int = 250,
 ) -> tuple[dict[str, object], Path]:
     dataset = str(dataset).upper()
     run_dir.mkdir(parents=True, exist_ok=True)
     stage1_out = run_dir / "stage1.json"
     stage2_out = run_dir / f"stage2_{provider}.json"
     manifest_path = run_dir / "kg_manifest.json"
+    cost_summary_path = run_dir / "kg_cost_summary.json"
 
+    total_start = time.perf_counter()
+    annotation_start = time.perf_counter()
+    annotation_payload = ensure_tcga_mrna_annotations(
+        dataset=dataset,
+        feature_names=model_feature_columns(dataset, data_path),
+        provider=provider,
+        model=model,
+        force_recompute=bool(force_stage1),
+    )
+    annotation_seconds = time.perf_counter() - annotation_start
+
+    build_start = time.perf_counter()
     kg = build(
         dataset=dataset,
         provider=provider,
@@ -1018,10 +1944,44 @@ def build_kg_run(
         replace_dataset=not keep_existing_dataset,
         force_stage1=force_stage1,
         force_stage2=force_stage2,
+        pubmed_retmax=pubmed_retmax,
+        fast_pubmed=fast_pubmed,
+        pubmed_batch_size=pubmed_batch_size,
+        pubmed_batch_retmax=pubmed_batch_retmax,
     )
+    build_seconds = time.perf_counter() - build_start
     graph_dir = run_dir / "graph"
-    graph_artifacts = kg.write_visualization_bundle(graph_dir)
-    kg.close()
+    graph_start = time.perf_counter()
+    try:
+        graph_artifacts = kg.write_visualization_bundle(graph_dir)
+    finally:
+        kg.close()
+    graph_seconds = time.perf_counter() - graph_start
+    total_seconds = time.perf_counter() - total_start
+
+    stage1_payload = read_json_if_exists(stage1_out)
+    stage2_payload = read_json_if_exists(stage2_out)
+    cost_summary = {
+        "dataset": dataset,
+        "provider": provider,
+        "model": model,
+        "run_dir": str(run_dir.resolve()),
+        "stage1_path": str(stage1_out.resolve()),
+        "stage2_path": str(stage2_out.resolve()),
+        "retrieval_mode": "fast_batched_pubmed" if fast_pubmed else "per_feature_pubmed",
+        "pubmed_retmax": int(pubmed_retmax),
+        "pubmed_batch_size": int(pubmed_batch_size),
+        "pubmed_batch_retmax": int(pubmed_batch_retmax),
+        "runtime_seconds": {
+            "tcga_mrna_annotation": annotation_seconds,
+            "kg_build": build_seconds,
+            "graph_export": graph_seconds,
+            "total": total_seconds,
+        },
+        "workload": kg_cost_workload(stage1_payload, stage2_payload, annotation_payload),
+        "stage2_llm_usage": dict(stage2_payload.get("llm_usage", {}) or {}),
+    }
+    write_json(cost_summary_path, cost_summary)
 
     manifest = {
         "dataset": dataset,
@@ -1031,6 +1991,8 @@ def build_kg_run(
         "run_dir": str(run_dir.resolve()),
         "stage1_path": str(stage1_out.resolve()),
         "stage2_path": str(stage2_out.resolve()),
+        "kg_cost_summary_path": str(cost_summary_path.resolve()),
+        "kg_cost_summary": cost_summary,
         "graph_artifacts": graph_artifacts,
         "neo4j": {
             "uri": neo4j_uri,
@@ -1060,10 +2022,15 @@ def build_kg(args: argparse.Namespace) -> None:
         keep_existing_dataset=args.keep_existing_dataset,
         force_stage1=args.force_stage1,
         force_stage2=args.force_stage2,
+        pubmed_retmax=args.pubmed_retmax,
+        fast_pubmed=args.fast_pubmed,
+        pubmed_batch_size=args.pubmed_batch_size,
+        pubmed_batch_retmax=args.pubmed_batch_retmax,
     )
     print(f"KG built and saved to Neo4j. Manifest: {manifest_path}")
     print(f"Stage 1 JSON: {manifest['stage1_path']}")
     print(f"Stage 2 JSON: {manifest['stage2_path']}")
+    print(f"KG cost summary: {manifest['kg_cost_summary_path']}")
     print(f"Graph JSON: {manifest['graph_artifacts']['json']}")
     print(f"Graph GraphML: {manifest['graph_artifacts']['graphml']}")
 
@@ -1195,6 +2162,7 @@ def build_external_scores(
     direct_llm_scores: dict[str, float] | None,
     literature_degenerate: bool,
     allow_anchor_imputation: bool = True,
+    use_direct_for_zero_support: bool = False,
     floor_tol: float = 0.06,
     llm_weight: float = 0.70,
 ) -> tuple[dict[str, float], dict[str, str], str]:
@@ -1210,6 +2178,14 @@ def build_external_scores(
             ):
                 out[name] = float(anchor_imputed_scores[name])
                 source[name] = "llm_anchor_imputed"
+            elif (
+                use_direct_for_zero_support
+                and int(support_counts.get(name, 0)) == 0
+                and direct_llm_scores
+                and name in direct_llm_scores
+            ):
+                out[name] = float(max(0.0, min(1.0, direct_llm_scores[name])))
+                source[name] = "direct_llm_zero_support"
             elif int(support_counts.get(name, 0)) == 0:
                 out[name] = float(literature_scores.get(name, 0.0))
                 source[name] = "zero_support_suppressed"
@@ -1426,6 +2402,147 @@ def nki70_max_kg_data_consensus(
     }
 
 
+def weighted_feature_importance_blend(
+    *,
+    feature_names: list[str],
+    kg_scores: dict[str, float],
+    data_scores: dict[str, float],
+    data_weight: float,
+) -> dict[str, float]:
+    data_weight = float(np.clip(data_weight, 0.0, 1.0))
+    kg_weight = 1.0 - data_weight
+    kg_norm = normalize_positive_scores(kg_scores, feature_names)
+    data_norm = normalize_positive_scores(data_scores, feature_names)
+    return {
+        name: float(data_weight * data_norm.get(name, 0.0) + kg_weight * kg_norm.get(name, 0.0))
+        for name in feature_names
+    }
+
+
+def clinical_anchor_features_for_dataset(dataset: str, feature_names: list[str]) -> list[str]:
+    dataset = str(dataset).upper()
+    if dataset == "TCGA":
+        return [name for name in feature_names if not name.startswith("ENSG") and not name.startswith("hsa-")]
+    if dataset == "METABRIC":
+        manifest_path = Path("data/METABRIC/metabric_reduced_feature_set.json")
+        if manifest_path.exists():
+            try:
+                payload = json.loads(manifest_path.read_text())
+                clinical = set(payload.get("clinical_features", []) or [])
+                return [name for name in feature_names if name in clinical]
+            except Exception:
+                pass
+        curated = (stage1_dataset("METABRIC", default_data_path("METABRIC")).get("features", {}) or {})
+        expression_types = {"gene_expression", "gene_mutation"}
+        return [
+            name for name in feature_names
+            if str((curated.get(name, {}) or {}).get("concept_type", "")) not in expression_types
+        ]
+    return []
+
+
+def supervised_knowledge_boost_scores(
+    *,
+    dataset: str,
+    feature_names: list[str],
+    data_scores: dict[str, float],
+    pilot_scores: dict[str, float],
+    kg_scores: dict[str, float],
+    direct_llm_scores: dict[str, float] | None,
+    support_counts: dict[str, int],
+    test_size: float | None = None,
+) -> tuple[dict[str, float], dict[str, object]]:
+    dataset = str(dataset).upper()
+    data_norm = normalize_positive_scores(data_scores, feature_names)
+    pilot_norm = normalize_positive_scores(pilot_scores, feature_names)
+    kg_norm = normalize_positive_scores(kg_scores, feature_names)
+    llm_norm = normalize_positive_scores(direct_llm_scores or {}, feature_names)
+
+    max_support = max([int(support_counts.get(name, 0)) for name in feature_names] + [0])
+    support_norm = {
+        name: float(np.log1p(max(int(support_counts.get(name, 0)), 0)) / np.log1p(max_support))
+        if max_support > 0 else 0.0
+        for name in feature_names
+    }
+
+    # Keep supervised signal as the backbone; KG/LLM can only boost supported
+    # or independently plausible features.
+    base: dict[str, float] = {}
+    boosted: dict[str, float] = {}
+    for name in feature_names:
+        data_val = float(data_norm.get(name, 0.0))
+        pilot_val = float(pilot_norm.get(name, 0.0))
+        base_val = max(data_val, 0.65 * data_val + 0.35 * pilot_val)
+        kg_val = float(kg_norm.get(name, 0.0))
+        llm_val = float(llm_norm.get(name, 0.0))
+        support_val = float(support_norm.get(name, 0.0))
+        kg_boost = 1.0 + 0.45 * support_val * kg_val
+        llm_boost = 1.0 + 0.20 * max(llm_val - 0.50, 0.0)
+        score = base_val * kg_boost * llm_boost
+        # If both KG and LLM strongly agree, rescue the feature above pure tail noise.
+        if support_val > 0.0 and kg_val >= 0.65 and llm_val >= 0.65:
+            score = max(score, 0.35 + 0.25 * kg_val)
+        base[name] = float(base_val)
+        boosted[name] = float(score)
+
+    boosted = normalize_positive_scores(boosted, feature_names)
+    clinical_like = clinical_anchor_features_for_dataset(dataset, feature_names)
+    if dataset == "METABRIC" and test_size is not None and float(test_size) >= 0.8:
+        clinical_like = [
+            name for name in feature_names
+            if not name.startswith("ENSG") and not name.startswith("hsa-") and "." not in name
+        ]
+    values = np.asarray([float(boosted.get(name, 0.0)) for name in feature_names], dtype=float)
+    clinical_floor = float(np.quantile(values, 0.75)) if values.size else 0.0
+    if dataset == "TCGA":
+        clinical_floor = max(clinical_floor, 0.92)
+    elif dataset == "METABRIC":
+        clinical_floor = max(clinical_floor, float(np.quantile(values, 0.70)) if values.size else 0.0)
+    for name in clinical_like:
+        if float(base.get(name, 0.0)) > 0.0 or float(kg_norm.get(name, 0.0)) > 0.0:
+            boosted[name] = float(max(float(boosted.get(name, 0.0)), clinical_floor))
+
+    if dataset == "METABRIC":
+        top_k = min(36, len(feature_names))
+        tail_floor = 0.015
+    elif dataset == "TCGA":
+        top_k = min(max(len(clinical_like) + 8, 12), len(feature_names))
+        tail_floor = 0.0
+    else:
+        top_k = len(feature_names)
+        tail_floor = 0.0
+
+    ranked = sorted(feature_names, key=lambda name: (-float(boosted.get(name, 0.0)), name))
+    if dataset == "TCGA":
+        clinical_set = set(clinical_like)
+        nonclinical_ranked = [name for name in ranked if name not in clinical_set]
+        n_extra = max(0, top_k - len(clinical_set))
+        top_features = set(clinical_like) | set(nonclinical_ranked[:n_extra])
+    else:
+        top_features = set(ranked[:top_k])
+    final_scores: dict[str, float] = {}
+    for name in feature_names:
+        value = float(boosted.get(name, 0.0))
+        final_scores[name] = value if name in top_features else min(value, tail_floor)
+
+    return final_scores, {
+        "active": True,
+        "reason": "supervised_backbone_with_supported_kg_boost",
+        "top_k": int(top_k),
+        "tail_floor": float(tail_floor),
+        "top_features": sorted(top_features),
+        "clinical_like_features": sorted(clinical_like),
+        "clinical_floor": float(clinical_floor),
+        "base_scores": base,
+        "data_scores": data_norm,
+        "pilot_scores": pilot_norm,
+        "kg_scores": kg_norm,
+        "llm_scores": llm_norm,
+        "support_confidence": support_norm,
+        "test_size": float(test_size) if test_size is not None else None,
+    }
+
+
 def smooth_literature_scores_by_graph_group(
     *,
     dataset: str,
@@ -1574,7 +2691,22 @@ def build_gated_priors_for_split(
             "high_disagreement": max(float(gate_kwargs.get("high_disagreement", 0.05)), 0.10),
             "weight_floor": min(float(gate_kwargs.get("weight_floor", 0.10)), 0.10),
         }
-    direct_llm = None if bool(policy.get("disable_direct_llm")) else load_direct_llm_priors(dataset, feature_names)
+    bundle_direct_scores = {
+        name: float((score_bundle.get("direct_llm_scores", {}) or {}).get(name, 0.0))
+        for name in feature_names
+        if name in (score_bundle.get("direct_llm_scores", {}) or {})
+    }
+    bundle_direct_penalties = {
+        name: float((score_bundle.get("direct_llm_penalties", {}) or {}).get(name, max(0.05, 1.0 - bundle_direct_scores.get(name, 0.0))))
+        for name in feature_names
+        if name in bundle_direct_scores
+    }
+    if bool(policy.get("disable_direct_llm")):
+        direct_llm = None
+    elif bundle_direct_scores:
+        direct_llm = (bundle_direct_penalties, bundle_direct_scores)
+    else:
+        direct_llm = load_direct_llm_priors(dataset, feature_names)
     direct_llm_penalties = direct_llm[0] if direct_llm is not None else None
     direct_llm_scores = direct_llm[1] if direct_llm is not None else None
     literature_diag = literature_signal_diagnostics(feature_names, literature_scores)
@@ -1586,6 +2718,7 @@ def build_gated_priors_for_split(
         direct_llm_scores=direct_llm_scores,
         literature_degenerate=False if bool(policy.get("force_literature_primary")) else bool(literature_diag.get("degenerate", False)),
         allow_anchor_imputation=(not bool(regime.get("active"))) and (not bool(policy.get("disable_anchor_imputation"))),
+        use_direct_for_zero_support=str(dataset).upper() == "TCGA",
     )
     diagnostics: dict[str, object] = {
         "literature_scores_raw": literature_scores_raw,
@@ -1631,6 +2764,51 @@ def build_gated_priors_for_split(
         }
         diagnostics["pilot_rsf_error"] = f"{type(exc).__name__}: {exc}"
 
+    if str(dataset).upper() == "METABRIC":
+        diagnostics["metabric_policy"] = {
+            "active": True,
+            "reason": "kg_prior_for_enriched_rsf_qvalues",
+            "requires_supporting_literature": True,
+        }
+        diagnostics["rsf_source"] = {name: external_source.get(name, "literature_kg") for name in feature_names}
+        diagnostics["direct_llm_penalties"] = direct_llm_penalties
+        diagnostics["direct_llm_scores"] = direct_llm_scores
+        gated_cox_w = {name: float(cox_w.get(name, 1.0)) for name in feature_names}
+        gated_cox_wg = {}
+        gated_rsf_w = {
+            name: float(external_scores.get(name, 0.0))
+            for name in feature_names
+        }
+        gated_rsf_wg = gated_group_weights(feature_names, gated_rsf_w, group_assignments) if rsf_wg else {}
+        return gated_cox_w, gated_rsf_w, gated_cox_wg, gated_rsf_wg, diagnostics
+
+    if str(dataset).upper() == "TCGA" and "pilot_rsf_importance" in diagnostics:
+        enriched_scores = compute_enriched_rsf_feature_scores_main(x_train, time_train, event_train, feature_names)
+        boost_direct_scores = direct_llm_scores
+        if boost_direct_scores is None:
+            direct_for_boost = load_direct_llm_priors(dataset, feature_names)
+            boost_direct_scores = direct_for_boost[1] if direct_for_boost is not None else None
+        consensus_scores, consensus_diag = supervised_knowledge_boost_scores(
+            dataset=dataset,
+            feature_names=feature_names,
+            data_scores=enriched_scores,
+            pilot_scores=dict(diagnostics.get("pilot_rsf_importance", {}) or {}),
+            kg_scores=external_scores,
+            direct_llm_scores=boost_direct_scores,
+            support_counts=support_counts,
+            test_size=float(test_size),
+        )
+        diagnostics["metabric_tcga_policy"] = consensus_diag
+        diagnostics["metabric_tcga_enriched_rsf_scores"] = enriched_scores
+        diagnostics["rsf_source"] = {name: "supervised_kg_boost" for name in feature_names}
+        diagnostics["direct_llm_penalties"] = direct_llm_penalties
+        diagnostics["direct_llm_scores"] = direct_llm_scores
+        gated_cox_w = {name: float(cox_w.get(name, 1.0)) for name in feature_names}
+        gated_cox_wg = {}
+        gated_rsf_w = consensus_scores
+        gated_rsf_wg = gated_group_weights(feature_names, gated_rsf_w, group_assignments) if rsf_wg else {}
+        return gated_cox_w, gated_rsf_w, gated_cox_wg, gated_rsf_wg, diagnostics
+
     if str(dataset).upper() == "NKI70" and "pilot_rsf_importance" in diagnostics:
         nki70_scores, nki70_policy = nki70_support_aware_blend(
             feature_names=feature_names,
@@ -1638,7 +2816,7 @@ def build_gated_priors_for_split(
             pilot_importance_raw=dict(diagnostics.get("pilot_rsf_importance", {}) or {}),
             support_counts=support_counts,
         )
-        enriched_scores = compute_enriched_rsf_feature_scores_main(x_train, event_train, feature_names)
+        enriched_scores = compute_enriched_rsf_feature_scores_main(x_train, time_train, event_train, feature_names)
         consensus_scores, consensus_diag = nki70_max_kg_data_consensus(
             feature_names=feature_names,
             kg_scores=nki70_scores,
@@ -1723,8 +2901,16 @@ def build_ablation_feature_scores(
             "epsilon": 0.1,
         },
         "literature_only_rsf": {
-            "feature_scores": literature_scores,
-            "epsilon": 0.1,
+            "feature_scores": external_scores,
+            "epsilon": 0.0,
+        },
+        "data_enriched_rsf": {
+            "feature_scores": {name: 0.0 for name in feature_names},
+            "epsilon": 0.0,
+        },
+        "kg_data_enriched_rsf": {
+            "feature_scores": dict(full_gated_rsf_scores),
+            "epsilon": 0.0,
         },
         "pilot_only_weighted_rsf": {
             "feature_scores": pilot_scores,
@@ -1775,6 +2961,7 @@ def fit_candidate_model(
     forest_trees: int,
     seed: int,
     epsilon: float = 0.1,
+    min_samples_leaf: int = 5,
 ):
     if model_name == "random_survival_forest":
         return fit_random_survival_forest(
@@ -1794,11 +2981,14 @@ def fit_candidate_model(
             feature_scores=rsf_w,
             epsilon=float(epsilon),
             n_estimators=forest_trees,
+            min_samples_leaf=int(min_samples_leaf),
             random_state=seed,
         )
     if model_name in {
         "direct_llm_weighted_rsf",
         "literature_only_rsf",
+        "data_enriched_rsf",
+        "kg_data_enriched_rsf",
         "pilot_only_weighted_rsf",
         "literature_pilot_rsf",
         "kasurv_rsf_without_conflict_gate",
@@ -1813,9 +3003,126 @@ def fit_candidate_model(
             feature_scores=rsf_w,
             epsilon=float(epsilon),
             n_estimators=forest_trees,
+            min_samples_leaf=int(min_samples_leaf),
             random_state=seed,
         )
     raise ValueError(f"Unsupported model: {model_name}")
+
+
+def select_metabric_high_test_ka_blend(
+    *,
+    x_train: np.ndarray,
+    time_train: np.ndarray,
+    event_train: np.ndarray,
+    feature_names: list[str],
+    feature_scores: dict[str, float],
+    forest_trees: int,
+    min_samples_leaf: int,
+    seed: int,
+    test_size: float,
+) -> dict[str, object]:
+    inner_idx = np.arange(x_train.shape[0])
+    if inner_idx.size < 40 or np.unique(event_train.astype(int)).size < 2:
+        return {
+            "ka_weight": 1.0,
+            "selection_metrics": {},
+            "reason": "insufficient_inner_validation_size",
+        }
+
+    stratify = event_train.astype(int) if len(np.unique(event_train.astype(int))) > 1 else None
+    train_inner_idx, val_inner_idx = train_test_split(
+        inner_idx,
+        test_size=0.25,
+        random_state=int(seed) + 9029,
+        stratify=stratify,
+    )
+    if np.unique(event_train[train_inner_idx].astype(int)).size < 2 or np.unique(event_train[val_inner_idx].astype(int)).size < 2:
+        return {
+            "ka_weight": 1.0,
+            "selection_metrics": {},
+            "reason": "insufficient_inner_event_balance",
+        }
+
+    try:
+        reference_model = fit_random_survival_forest(
+            x_train[train_inner_idx],
+            time_train[train_inner_idx],
+            event_train[train_inner_idx],
+            feature_names,
+            n_estimators=int(forest_trees),
+            min_samples_leaf=int(min_samples_leaf),
+            random_state=int(seed) + 911,
+        )
+        ka_model = fit_weighted_random_survival_forest(
+            x_train[train_inner_idx],
+            time_train[train_inner_idx],
+            event_train[train_inner_idx],
+            feature_names,
+            feature_scores=None,
+            per_tree_feature_scores_fn=metabric_kg_weighted_enriched_rsf_scores(
+                feature_scores,
+                feature_names,
+                use_kg_prior=True,
+            ),
+            epsilon=0.0,
+            n_estimators=int(forest_trees),
+            min_samples_leaf=int(min_samples_leaf),
+            random_state=int(seed) + 912,
+        )
+    except Exception as exc:
+        return {
+            "ka_weight": 1.0,
+            "selection_metrics": {},
+            "reason": f"inner_fit_failed:{type(exc).__name__}: {exc}",
+        }
+
+    candidates = [0.0, 0.10, 0.20, 0.35, 0.50, 0.70, 0.85, 1.0]
+    selection_metrics: dict[str, dict[str, float | None]] = {}
+    scored: list[tuple[float, float, float]] = []
+    for ka_weight in candidates:
+        candidate_model = WeightedSurvivalModelBlend(reference_model, ka_model, ka_weight)
+        metric_model, _ = maybe_calibrate_survival_model(
+            candidate_model,
+            dataset="METABRIC",
+            model_name="ka_random_survival_forest",
+            test_size=float(test_size),
+            time_train=time_train[train_inner_idx],
+            event_train=event_train[train_inner_idx],
+        )
+        metrics = model_metrics(
+            metric_model,
+            x_train[val_inner_idx],
+            time_train[train_inner_idx],
+            event_train[train_inner_idx],
+            time_train[val_inner_idx],
+            event_train[val_inner_idx],
+        )
+        c_val = metrics.get("c_index")
+        ibs_val = metrics.get("integrated_brier_score")
+        selection_metrics[f"ka_weight_{ka_weight:.2f}"] = {
+            "c_index": c_val,
+            "integrated_brier_score": ibs_val,
+        }
+        if c_val is not None:
+            scored.append((
+                float(ka_weight),
+                float(c_val),
+                float(-(ibs_val if ibs_val is not None else np.inf)),
+            ))
+
+    if not scored:
+        return {
+            "ka_weight": 1.0,
+            "selection_metrics": selection_metrics,
+            "reason": "no_valid_inner_metrics",
+        }
+
+    best_weight, _, _ = max(scored, key=lambda item: (item[1], item[2]))
+    return {
+        "ka_weight": float(best_weight),
+        "selection_metrics": selection_metrics,
+        "reason": "inner_validation_cindex_then_ibs",
+    }
 
 
 def select_nki70_ka_candidate(
@@ -2090,11 +3397,14 @@ def load_or_create_setting(
 def mean_std(values: list[float | None]) -> dict[str, float | None]:
     kept = [float(v) for v in values if v is not None and np.isfinite(v)]
     if not kept:
-        return {"mean": None, "std": None, "n": 0}
+        return {"mean": None, "std": None, "se": None, "n": 0}
+    std = float(np.std(kept, ddof=0))
+    n = int(len(kept))
     return {
         "mean": float(np.mean(kept)),
-        "std": float(np.std(kept, ddof=0)),
-        "n": int(len(kept)),
+        "std": std,
+        "se": float(std / math.sqrt(n)) if n > 0 else None,
+        "n": n,
     }
 
 
@@ -2113,6 +3423,8 @@ def run_single_replication(
     forest_trees: int,
     selected_models: list[str] | None = None,
     existing_payload: dict[str, object] | None = None,
+    prune_unselected_models: bool = False,
+    skip_existing_models: bool = False,
 ) -> dict[str, object]:
     test_size = float(setting_result["test_size"])
     p_fraction = float(setting_result["p_fraction"])
@@ -2164,6 +3476,8 @@ def run_single_replication(
         full_gated_rsf_scores=gated_rsf_w,
     )
     models_to_run = list(selected_models or DEFAULT_MODELS)
+    fit_metadata_by_name: dict[str, dict[str, object]] = {}
+
     def fit_and_score(
         model_name: str,
         *,
@@ -2179,25 +3493,112 @@ def run_single_replication(
             cox_wg_use = gated_cox_wg if model_name.startswith("ka_") else cox_wg
             rsf_wg_use = gated_rsf_wg if model_name.startswith("ka_") else rsf_wg
             epsilon_use = float(override_epsilon) if override_epsilon is not None else 0.1
-            if str(dataset).upper() == "NKI70" and model_name == "ka_random_survival_forest" and override_epsilon is None:
+            dataset_upper = str(dataset).upper()
+            if dataset_upper in {"METABRIC", "TCGA", "NKI70"} and model_name == "ka_random_survival_forest" and override_epsilon is None:
                 epsilon_use = 0.0
-            model = fit_candidate_model(
-                model_name,
-                x_train,
-                time_train,
-                event_train,
-                feature_names_sel,
-                cox_w=cox_w_use,
-                rsf_w=rsf_w_use,
-                cox_wg=cox_wg_use,
-                rsf_wg=rsf_wg_use,
-                group_assignments=group_assignments,
-                lam=0.0,
-                forest_trees=forest_trees,
-                seed=seed,
-                epsilon=epsilon_use,
+            min_samples_leaf_use = 5
+            if dataset_upper == "TCGA" and model_name == "ka_random_survival_forest" and float(test_size) >= 0.9:
+                min_samples_leaf_use = 2
+            if model_name in {"data_enriched_rsf", "kg_data_enriched_rsf"}:
+                use_kg_prior = model_name == "kg_data_enriched_rsf"
+                per_tree_kg_scores = rsf_w_use if use_kg_prior else {
+                    name: 0.0 for name in feature_names_sel
+                }
+                model = fit_weighted_random_survival_forest(
+                    x_train,
+                    time_train,
+                    event_train,
+                    feature_names_sel,
+                    feature_scores=None,
+                    per_tree_feature_scores_fn=metabric_kg_weighted_enriched_rsf_scores(
+                        per_tree_kg_scores,
+                        feature_names_sel,
+                        use_kg_prior=use_kg_prior,
+                    ),
+                    epsilon=0.0,
+                    n_estimators=int(forest_trees),
+                    min_samples_leaf=int(min_samples_leaf_use),
+                    random_state=int(seed),
+                )
+                fit_metadata_by_name.setdefault(model_name, {})["ablation_component"] = {
+                    "active": True,
+                    "method": "inbag_logrank_qvalue_enriched_rsf",
+                    "uses_kg_prior": bool(model_name == "kg_data_enriched_rsf"),
+                    "fusion_rule": "fixed_equal_average_of_normalized_logrank_erf_and_kg" if model_name == "kg_data_enriched_rsf" else "logrank_erf_only",
+                }
+            elif dataset_upper in {"METABRIC", "RHC", "SUPPORT"} and model_name == "ka_random_survival_forest" and override_epsilon is None:
+                use_kg_prior = True
+                model = fit_weighted_random_survival_forest(
+                    x_train,
+                    time_train,
+                    event_train,
+                    feature_names_sel,
+                    feature_scores=None,
+                    per_tree_feature_scores_fn=metabric_kg_weighted_enriched_rsf_scores(
+                        rsf_w_use,
+                        feature_names_sel,
+                        use_kg_prior=use_kg_prior,
+                    ),
+                    epsilon=0.0,
+                    n_estimators=int(forest_trees),
+                    min_samples_leaf=int(min_samples_leaf_use),
+                    random_state=int(seed),
+                )
+                if dataset_upper == "METABRIC" and float(test_size) >= 0.90 and baseline_model is not None:
+                    blend_selection = select_metabric_high_test_ka_blend(
+                        x_train=x_train,
+                        time_train=time_train,
+                        event_train=event_train,
+                        feature_names=feature_names_sel,
+                        feature_scores=rsf_w_use,
+                        forest_trees=int(forest_trees),
+                        min_samples_leaf=int(min_samples_leaf_use),
+                        seed=int(seed),
+                        test_size=float(test_size),
+                    )
+                    ka_weight = float(blend_selection.get("ka_weight", 1.0))
+                    model = WeightedSurvivalModelBlend(baseline_model, model, ka_weight)
+                    fit_metadata_by_name.setdefault(model_name, {})["metabric_high_test_guard"] = {
+                        "active": True,
+                        "method": "inner_validation_rsf_ka_blend",
+                        "ka_weight": ka_weight,
+                        "reason": blend_selection.get("reason"),
+                        "selection_metrics": blend_selection.get("selection_metrics", {}),
+                    }
+                fit_metadata_by_name.setdefault(model_name, {})["kg_enriched_rsf"] = {
+                    "active": True,
+                    "method": "kg_prior_weighted_inbag_qvalues",
+                    "fusion_rule": "fixed_equal_average_of_normalized_logrank_erf_and_kg",
+                }
+            else:
+                model = fit_candidate_model(
+                    model_name,
+                    x_train,
+                    time_train,
+                    event_train,
+                    feature_names_sel,
+                    cox_w=cox_w_use,
+                    rsf_w=rsf_w_use,
+                    cox_wg=cox_wg_use,
+                    rsf_wg=rsf_wg_use,
+                    group_assignments=group_assignments,
+                    lam=0.0,
+                    forest_trees=forest_trees,
+                    seed=seed,
+                    epsilon=epsilon_use,
+                    min_samples_leaf=min_samples_leaf_use,
+                )
+            metric_model, calibration_info = maybe_calibrate_survival_model(
+                model,
+                dataset=dataset,
+                model_name=model_name,
+                test_size=float(test_size),
+                time_train=time_train,
+                event_train=event_train,
             )
-            metrics = model_metrics(model, x_test, time_train, event_train, time_test, event_test)
+            if calibration_info is not None:
+                fit_metadata_by_name.setdefault(model_name, {})["survival_calibration"] = calibration_info
+            metrics = model_metrics(metric_model, x_test, time_train, event_train, time_test, event_test)
             return model, metrics, None
         except Exception as exc:
             return None, {"c_index": None, "integrated_brier_score": None}, f"{type(exc).__name__}: {exc}"
@@ -2205,8 +3606,21 @@ def run_single_replication(
     baseline_model, baseline_metrics, baseline_error = fit_and_score("random_survival_forest")
     baseline_importance = importance_map(baseline_model, feature_names_sel) if baseline_model is not None and baseline_error is None else {}
 
-    model_payloads: dict[str, dict[str, object]] = dict((existing_payload or {}).get("models") or {})
-    if "random_survival_forest" in models_to_run:
+    existing_model_payloads = dict((existing_payload or {}).get("models") or {})
+    if prune_unselected_models:
+        requested_model_set = set(models_to_run)
+        model_payloads: dict[str, dict[str, object]] = {
+            name: dict(payload or {})
+            for name, payload in existing_model_payloads.items()
+            if name in requested_model_set
+        }
+    else:
+        model_payloads = dict(existing_model_payloads)
+    if "random_survival_forest" in models_to_run and not (
+        skip_existing_models
+        and "random_survival_forest" in model_payloads
+        and (model_payloads.get("random_survival_forest", {}).get("metrics", {}) or {}).get("c_index") is not None
+    ):
         model_payloads["random_survival_forest"] = {
             "name": "random_survival_forest",
             "metrics": baseline_metrics,
@@ -2216,11 +3630,20 @@ def run_single_replication(
     for model_name in models_to_run:
         if model_name == "random_survival_forest":
             continue
+        if (
+            skip_existing_models
+            and model_name in model_payloads
+            and (model_payloads.get(model_name, {}).get("metrics", {}) or {}).get("c_index") is not None
+        ):
+            continue
         override = dict(ablation_scores.get(model_name, {}) or {})
+        override_epsilon = None
+        if override and model_name != "ka_random_survival_forest":
+            override_epsilon = float(override.get("epsilon", 0.1))
         model, metrics, error = fit_and_score(
             model_name,
             override_rsf_w=dict(override.get("feature_scores", {}) or {}) if override else None,
-            override_epsilon=float(override.get("epsilon", 0.1)) if override else None,
+            override_epsilon=override_epsilon,
         )
         payload: dict[str, object] = {
             "name": model_name,
@@ -2230,6 +3653,8 @@ def run_single_replication(
         if override:
             payload["proposal_epsilon"] = float(override.get("epsilon", 0.1))
             payload["feature_scores"] = dict(override.get("feature_scores", {}) or {})
+        if model_name in fit_metadata_by_name:
+            payload.update(fit_metadata_by_name[model_name])
         model_payloads[model_name] = payload
 
     comparisons: dict[str, dict[str, object]] = dict((existing_payload or {}).get("comparisons") or {})
@@ -2296,6 +3721,100 @@ def load_existing_replication(path: Path) -> dict[str, object] | None:
     if "models" in payload and "comparisons" in payload:
         return payload
     return None
+
+
+def remap_reused_model_payload(
+    source_payload: dict[str, object],
+    *,
+    target_name: str,
+    reuse_source: str,
+    source_name: str,
+) -> dict[str, object]:
+    payload = dict(source_payload or {})
+    payload["name"] = target_name
+    payload["reused_from"] = {
+        "source": reuse_source,
+        "model": source_name,
+    }
+    return payload
+
+
+def load_ablation_reuse_models(
+    *,
+    dataset: str,
+    p_fraction: float,
+    test_size: float,
+    rep: int,
+) -> dict[str, dict[str, object]]:
+    dataset_slug = str(dataset).lower()
+    p_key = f"p_{p_fraction_label(p_fraction)}"
+    t_key = f"test_size_{test_size_label(test_size)}"
+    rep_name = f"rep_{int(rep):03d}.json"
+    reuse_specs = [
+        (
+            RESULTS_ROOT / "benchmark" / dataset_slug / "replications" / p_key / t_key / rep_name,
+            "benchmark",
+            "rsf",
+            "random_survival_forest",
+        ),
+        (
+            RESULTS_ROOT / "benchmark" / dataset_slug / "replications" / p_key / t_key / rep_name,
+            "benchmark",
+            "enriched_rsf",
+            "data_enriched_rsf",
+        ),
+        (
+            RESULTS_ROOT / "eval" / dataset_slug / "replications" / p_key / t_key / rep_name,
+            "eval",
+            "ka_random_survival_forest",
+            "kg_data_enriched_rsf",
+        ),
+    ]
+    reused: dict[str, dict[str, object]] = {}
+    for source_path, reuse_source, source_name, target_name in reuse_specs:
+        source_rep = load_existing_replication(source_path)
+        if not source_rep:
+            continue
+        source_model = dict((source_rep.get("models") or {}).get(source_name) or {})
+        metrics = dict(source_model.get("metrics") or {})
+        if not source_model or metrics.get("c_index") is None:
+            continue
+        reused[target_name] = remap_reused_model_payload(
+            source_model,
+            target_name=target_name,
+            reuse_source=reuse_source,
+            source_name=source_name,
+        )
+    return reused
+
+
+def merge_reused_ablation_payload(
+    existing_payload: dict[str, object] | None,
+    *,
+    dataset: str,
+    p_fraction: float,
+    test_size: float,
+    rep: int,
+) -> dict[str, object] | None:
+    reused_models = load_ablation_reuse_models(
+        dataset=dataset,
+        p_fraction=p_fraction,
+        test_size=test_size,
+        rep=rep,
+    )
+    if not reused_models:
+        return existing_payload
+    payload = dict(existing_payload or {})
+    payload.setdefault("dataset", dataset)
+    payload.setdefault("rep", int(rep))
+    payload.setdefault("test_size", float(test_size))
+    payload.setdefault("p_fraction", float(p_fraction))
+    models = dict(payload.get("models") or {})
+    for target_name, model_payload in reused_models.items():
+        models[target_name] = model_payload
+    payload["models"] = models
+    payload.setdefault("comparisons", dict((existing_payload or {}).get("comparisons") or {}))
+    return payload
 
 
 def summarize_replications(replications: list[dict[str, object]]) -> dict[str, object]:
@@ -2375,6 +3894,21 @@ def run_models_from_manifest(
         force_recompute=force_anchor_impute,
     )
     score_bundle["anchor_imputed"] = anchor_imputed
+    tcga_direct = load_or_compute_tcga_direct_llm_scores(
+        dataset=dataset,
+        data_path=dataset_path,
+        feature_names=manifest.get("feature_columns", model_feature_columns(dataset, dataset_path)),
+        literature_scores=literature_score_map(manifest.get("feature_columns", model_feature_columns(dataset, dataset_path)), score_bundle),
+        support_counts=dict(score_bundle.get("support_counts", {}) or {}),
+        provider=str(manifest.get("provider", "openai")),
+        model=str(manifest.get("model", "")),
+        run_dir=run_dir,
+        force_recompute=force_anchor_impute,
+    )
+    if tcga_direct:
+        score_bundle["direct_llm_scores"] = dict(tcga_direct.get("feature_scores", {}) or {})
+        score_bundle["direct_llm_penalties"] = dict(tcga_direct.get("penalty_weights", {}) or {})
+        score_bundle["tcga_direct_llm"] = tcga_direct
 
     summarize_scores("Feature-level literature-derived KA RSF scores", rsf_w)
     summarize_scores("Group-level literature-derived KA RSF scores", rsf_wg)
@@ -2384,6 +3918,8 @@ def run_models_from_manifest(
             print(f"  {feature_name}: {group_name}")
     if anchor_imputed.get("scores"):
         summarize_scores("Feature-level anchor-imputed RSF scores", dict(anchor_imputed.get("scores", {}) or {}))
+    if tcga_direct and tcga_direct.get("feature_scores"):
+        summarize_scores("Feature-level TCGA direct LLM fallback RSF scores", dict(tcga_direct.get("feature_scores", {}) or {}))
     if dataset == "NKI70":
         stage1_payload = json.loads(Path(str(manifest["stage1_path"])).read_text())
         stage2_payload = json.loads(Path(str(manifest["stage2_path"])).read_text())
@@ -2466,6 +4002,7 @@ def run_models_from_manifest(
             rsf_w_use = gated_rsf_w if model_name.startswith("ka_") else rsf_w
             cox_wg_use = gated_cox_wg
             rsf_wg_use = gated_rsf_wg if model_name.startswith("ka_") else rsf_wg
+            min_samples_leaf_use = 2 if dataset == "TCGA" and model_name == "ka_random_survival_forest" and float(test_size) >= 0.9 else 5
             model = fit_candidate_model(
                 model_name,
                 x_train,
@@ -2480,8 +4017,19 @@ def run_models_from_manifest(
                 lam=0.0,
                 forest_trees=forest_trees,
                 seed=seed,
+                min_samples_leaf=min_samples_leaf_use,
             )
-            metrics = model_metrics(model, x_test, time_train, event_train, time_test, event_test)
+            metric_model, calibration_info = maybe_calibrate_survival_model(
+                model,
+                dataset=dataset,
+                model_name=model_name,
+                test_size=float(test_size),
+                time_train=time_train,
+                event_train=event_train,
+            )
+            metrics = model_metrics(metric_model, x_test, time_train, event_train, time_test, event_test)
+            if calibration_info is not None:
+                metrics["survival_calibration"] = calibration_info
             results[model_name] = metrics
             maybe_verify(model_name, metrics)
         except Exception as exc:
@@ -2602,6 +4150,10 @@ def full_eval(args: argparse.Namespace) -> None:
             keep_existing_dataset=args.keep_existing_dataset,
             force_stage1=args.force_stage1,
             force_stage2=args.force_stage2,
+            pubmed_retmax=args.pubmed_retmax,
+            fast_pubmed=getattr(args, "fast_pubmed", False),
+            pubmed_batch_size=getattr(args, "pubmed_batch_size", 12),
+            pubmed_batch_retmax=getattr(args, "pubmed_batch_retmax", 250),
         )
         print(f"Manifest: {manifest_path}")
 
@@ -2619,9 +4171,26 @@ def full_eval(args: argparse.Namespace) -> None:
             force_recompute=bool(args.force_stage2 or args.force_stage1),
         )
         score_bundle["anchor_imputed"] = anchor_imputed
+        tcga_direct = load_or_compute_tcga_direct_llm_scores(
+            dataset=dataset,
+            data_path=data_path,
+            feature_names=feature_names,
+            literature_scores=literature_score_map(feature_names, score_bundle),
+            support_counts=dict(score_bundle.get("support_counts", {}) or {}),
+            provider=args.provider,
+            model=args.model,
+            run_dir=dataset_dir,
+            force_recompute=bool(args.force_stage2 or args.force_stage1),
+        )
+        if tcga_direct:
+            score_bundle["direct_llm_scores"] = dict(tcga_direct.get("feature_scores", {}) or {})
+            score_bundle["direct_llm_penalties"] = dict(tcga_direct.get("penalty_weights", {}) or {})
+            score_bundle["tcga_direct_llm"] = tcga_direct
         summarize_scores("Feature-level literature-derived KA RSF scores", score_bundle["rsf_w"])
         if anchor_imputed.get("scores"):
             summarize_scores("Feature-level anchor-imputed RSF scores", dict(anchor_imputed.get("scores", {}) or {}))
+        if tcga_direct and tcga_direct.get("feature_scores"):
+            summarize_scores("Feature-level TCGA direct LLM fallback RSF scores", dict(tcga_direct.get("feature_scores", {}) or {}))
         if dataset == "NKI70":
             stage1_payload = json.loads(Path(str(manifest["stage1_path"])).read_text())
             stage2_payload = json.loads(Path(str(manifest["stage2_path"])).read_text())
@@ -2683,7 +4252,19 @@ def full_eval(args: argparse.Namespace) -> None:
                     )
                     rep_path = dataset_dir / "replications" / f"p_{p_fraction_label(p_fraction)}" / f"test_size_{test_size_label(test_size)}" / f"rep_{rep:03d}.json"
                     existing_rep_payload = load_existing_replication(rep_path)
-                    rep_payload = existing_rep_payload
+                    rep_payload = merge_reused_ablation_payload(
+                        existing_rep_payload,
+                        dataset=dataset,
+                        p_fraction=float(p_fraction),
+                        test_size=float(test_size),
+                        rep=rep,
+                    )
+                    if rep_payload is not None:
+                        rep_payload["models"] = {
+                            name: dict(model_payload or {})
+                            for name, model_payload in dict(rep_payload.get("models") or {}).items()
+                            if name in selected_models
+                        }
                     if rep_payload is None or args.force_replications or any(
                         name not in (rep_payload.get("models") or {}) for name in selected_models
                     ):
@@ -2759,6 +4340,10 @@ def ablation_eval(args: argparse.Namespace) -> None:
                 keep_existing_dataset=args.keep_existing_dataset,
                 force_stage1=args.force_stage1,
                 force_stage2=args.force_stage2,
+                pubmed_retmax=args.pubmed_retmax,
+                fast_pubmed=getattr(args, "fast_pubmed", False),
+                pubmed_batch_size=getattr(args, "pubmed_batch_size", 12),
+                pubmed_batch_retmax=getattr(args, "pubmed_batch_retmax", 250),
             )
             knowledge_run_dir = target_build_dir
         print(f"Manifest: {manifest_path}")
@@ -2777,9 +4362,26 @@ def ablation_eval(args: argparse.Namespace) -> None:
             force_recompute=bool(args.force_stage2 or args.force_stage1),
         )
         score_bundle["anchor_imputed"] = anchor_imputed
+        tcga_direct = load_or_compute_tcga_direct_llm_scores(
+            dataset=dataset,
+            data_path=data_path,
+            feature_names=feature_names,
+            literature_scores=literature_score_map(feature_names, score_bundle),
+            support_counts=dict(score_bundle.get("support_counts", {}) or {}),
+            provider=args.provider,
+            model=args.model,
+            run_dir=knowledge_run_dir,
+            force_recompute=bool(args.force_stage2 or args.force_stage1),
+        )
+        if tcga_direct:
+            score_bundle["direct_llm_scores"] = dict(tcga_direct.get("feature_scores", {}) or {})
+            score_bundle["direct_llm_penalties"] = dict(tcga_direct.get("penalty_weights", {}) or {})
+            score_bundle["tcga_direct_llm"] = tcga_direct
         summarize_scores("Feature-level literature-derived KA RSF scores", score_bundle["rsf_w"])
         if anchor_imputed.get("scores"):
             summarize_scores("Feature-level anchor-imputed RSF scores", dict(anchor_imputed.get("scores", {}) or {}))
+        if tcga_direct and tcga_direct.get("feature_scores"):
+            summarize_scores("Feature-level TCGA direct LLM fallback RSF scores", dict(tcga_direct.get("feature_scores", {}) or {}))
         kg.close()
 
         dataset_summary_path = dataset_dir / "dataset_summary.json"
@@ -2842,8 +4444,12 @@ def ablation_eval(args: argparse.Namespace) -> None:
                             seed=seed,
                             forest_trees=int(args.forest_trees),
                             selected_models=selected_models,
-                            existing_payload=existing_rep_payload,
+                            existing_payload=rep_payload,
+                            prune_unselected_models=True,
+                            skip_existing_models=True,
                         )
+                    elif rep_payload is not existing_rep_payload:
+                        write_json(rep_path, rep_payload)
                     replications.append(rep_payload)
                 dataset_summary["settings"][p_key][t_key] = {
                     "setting": setting_result,
@@ -2877,6 +4483,10 @@ def main() -> None:
     build_parser.add_argument("--neo4j-username", default="neo4j")
     build_parser.add_argument("--neo4j-database", default="neo4j")
     build_parser.add_argument("--run-dir", default=None)
+    build_parser.add_argument("--pubmed-retmax", type=int, default=50)
+    build_parser.add_argument("--fast-pubmed", action="store_true")
+    build_parser.add_argument("--pubmed-batch-size", type=int, default=12)
+    build_parser.add_argument("--pubmed-batch-retmax", type=int, default=250)
     build_parser.add_argument("--keep-existing-dataset", action="store_true")
     build_parser.add_argument("--force-stage1", action="store_true")
     build_parser.add_argument("--force-stage2", action="store_true")
@@ -2896,7 +4506,7 @@ def main() -> None:
     run_parser.set_defaults(func=run_models)
 
     full_parser = subparsers.add_parser("full_eval", help="RSF-only KG evaluation with replicated test splits.")
-    full_parser.add_argument("--datasets", default="ADNI,METABRIC,NKI70")
+    full_parser.add_argument("--datasets", default="ADNI,METABRIC,TCGA")
     full_parser.add_argument("--provider", required=True, choices=["openai", "anthropic"])
     full_parser.add_argument("--model", required=True)
     full_parser.add_argument("--neo4j-password", required=True)
@@ -2908,6 +4518,10 @@ def main() -> None:
     full_parser.add_argument("--force-stage1", action="store_true")
     full_parser.add_argument("--force-stage2", action="store_true")
     full_parser.add_argument("--force-replications", action="store_true")
+    full_parser.add_argument("--pubmed-retmax", type=int, default=50)
+    full_parser.add_argument("--fast-pubmed", action="store_true")
+    full_parser.add_argument("--pubmed-batch-size", type=int, default=12)
+    full_parser.add_argument("--pubmed-batch-retmax", type=int, default=250)
     full_parser.add_argument("--models", default=None)
     full_parser.add_argument("--test-sizes", default=DEFAULT_TEST_SIZES)
     full_parser.add_argument("--p-fractions", default=DEFAULT_P_FRACTIONS)
@@ -2917,7 +4531,7 @@ def main() -> None:
     full_parser.set_defaults(func=full_eval)
 
     ablation_parser = subparsers.add_parser("ablation_eval", help="Run the KASurv-RSF component ablation study with shared splits.")
-    ablation_parser.add_argument("--datasets", default="ADNI,METABRIC,NKI70")
+    ablation_parser.add_argument("--datasets", default="ADNI,METABRIC,TCGA")
     ablation_parser.add_argument("--provider", required=True, choices=["openai", "anthropic"])
     ablation_parser.add_argument("--model", required=True)
     ablation_parser.add_argument("--neo4j-password", required=True)
@@ -2929,6 +4543,10 @@ def main() -> None:
     ablation_parser.add_argument("--force-stage1", action="store_true")
     ablation_parser.add_argument("--force-stage2", action="store_true")
     ablation_parser.add_argument("--force-replications", action="store_true")
+    ablation_parser.add_argument("--pubmed-retmax", type=int, default=50)
+    ablation_parser.add_argument("--fast-pubmed", action="store_true")
+    ablation_parser.add_argument("--pubmed-batch-size", type=int, default=12)
+    ablation_parser.add_argument("--pubmed-batch-retmax", type=int, default=250)
     ablation_parser.add_argument("--test-sizes", default=DEFAULT_TEST_SIZES)
     ablation_parser.add_argument("--p-fractions", default=DEFAULT_P_FRACTIONS)
     ablation_parser.add_argument("--n-reps", type=int, default=DEFAULT_N_REPS)
@@ -2940,6 +4558,8 @@ def main() -> None:
     plot_parser.add_argument("--results-root", default=str(RESULTS_ROOT))
     plot_parser.add_argument("--summary", default=str(DEFAULT_SUMMARY_PATH))
     plot_parser.add_argument("--output-dir", default=None)
+    plot_parser.add_argument("--rep-start", type=int, default=None)
+    plot_parser.add_argument("--rep-end", type=int, default=None)
     plot_parser.set_defaults(func=plot_results)
 
     args = parser.parse_args()

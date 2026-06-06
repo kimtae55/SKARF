@@ -1,9 +1,8 @@
 """Stage 1 retrieval for KASurv.
 
 This module implements the current Stage 1 pipeline described in the proposal:
-1. query PubTator3 first for entity resolution and relation search;
-2. if PubTator3 returns no useful entity or no useful relation signal, fall back
-   to PubMed search and abstract retrieval.
+1. canonicalize dataset feature and endpoint strings into PubMed query aliases;
+2. retrieve PubMed abstracts with endpoint-aware, progressively broader queries.
 
 Example:
     python src/stage1.py --dataset ADNI
@@ -37,6 +36,7 @@ OUTDIR = Path("results/stage1")
 MAX_RETRIES = 6
 BASE_BACKOFF = 1.5
 PUBMED_EFETCH_BATCH_SIZE = 10
+FAST_PUBMED_EFETCH_BATCH_SIZE = 100
 NCBI_API_KEY = os.environ.get("NCBI_API_KEY")
 NCBI_EMAIL = os.environ.get("NCBI_EMAIL")
 
@@ -162,20 +162,47 @@ def _queryable_definition(value: str | None, *, max_words: int = 8, max_chars: i
 
 def entity_query_terms(cfg: dict[str, Any]) -> list[str]:
     values: list[str | None] = []
-    values.extend(cfg.get("aliases", []) or [])
     values.append(cfg.get("name"))
+    values.extend(cfg.get("aliases", []) or [])
+    display_name = cfg.get("display_name")
+    if display_name:
+        values.append(display_name)
+    for value in list(values):
+        if value and "_" in str(value):
+            values.append(str(value).replace("_", " "))
     definition_term = _queryable_definition(cfg.get("definition"))
     if definition_term:
         values.append(definition_term)
     terms = dedupe_terms(values)
+
+    def priority(text: str) -> tuple[int, int, str]:
+        lower = str(text).lower()
+        if any(key in lower for key in ("survival", "prognosis", "outcome", "mortality", "recurrence", "metastasis")):
+            bucket = 0
+        elif "breast cancer" in lower:
+            bucket = 1
+        elif len(str(text).split()) <= 4:
+            bucket = 2
+        else:
+            bucket = 3
+        return (bucket, len(str(text)), lower)
+
     return sorted(
         terms,
-        key=lambda text: (
-            0 if len(str(text).split()) > 1 else 1,
-            -len(str(text)),
-            str(text).lower(),
-        ),
+        key=priority,
     )
+
+
+def synthetic_candidate(cfg: dict[str, Any], query: str | None = None) -> dict[str, Any]:
+    name = str(cfg.get("name") or query or "").strip()
+    concept = cfg.get("concept") or "biomedical_concept"
+    return {
+        "query": query or name,
+        "id": None,
+        "name": name,
+        "concept": concept,
+        "raw": {"source": "dataset_metadata"},
+    }
 
 
 def pick_best_candidate_from_terms(query_terms: list[str], concept: str | None, limit: int = 10) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str | None]:
@@ -303,7 +330,124 @@ def _pubmed_or_clause(terms: list[str], limit: int = 6) -> str:
     return " OR ".join(kept)
 
 
-def pubmed_search(feature_terms: list[str], outcome_terms: list[str], retmax: int = 20) -> tuple[str, list[str]]:
+def endpoint_query_terms(dataset: str, outcome_cfg: dict[str, Any]) -> list[str]:
+    dataset = str(dataset).upper()
+    base = entity_query_terms(outcome_cfg)
+    if dataset == "ADNI":
+        extra = [
+            "Alzheimer disease",
+            "Alzheimer's disease",
+            "dementia",
+            "cognitive decline",
+            "disease progression",
+            "conversion",
+            "prognosis",
+        ]
+    elif dataset in {"METABRIC", "NKI70", "TCGA"}:
+        extra = [
+            "breast cancer",
+            "breast neoplasms",
+            "prognosis",
+            "survival",
+            "overall survival",
+            "mortality",
+            "recurrence",
+            "metastasis",
+            "disease-free survival",
+        ]
+    else:
+        extra = ["survival", "prognosis", "mortality", "recurrence", "progression"]
+    return dedupe_terms([*base, *extra])
+
+
+def disease_query_terms(dataset: str, outcome_cfg: dict[str, Any]) -> list[str]:
+    dataset = str(dataset).upper()
+    if dataset == "ADNI":
+        return ["Alzheimer disease", "Alzheimer's disease", "dementia"]
+    if dataset in {"METABRIC", "NKI70", "TCGA"}:
+        return ["breast cancer", "breast neoplasms", "BRCA"]
+    return entity_query_terms(outcome_cfg)[:4]
+
+
+def _pubmed_query(query: str, retmax: int) -> list[str]:
+    payload = get_json(
+        PUBMED_ESEARCH_URL,
+        db="pubmed",
+        term=query,
+        retmode="json",
+        retmax=retmax,
+        sort="relevance",
+    )
+    return payload.get("esearchresult", {}).get("idlist", [])
+
+
+def pubmed_query_attempts(dataset: str, feature_terms: list[str], outcome_terms: list[str], outcome_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    feature_clause = _pubmed_or_clause(feature_terms, limit=8)
+    if not feature_clause:
+        return []
+    endpoint_clause = _pubmed_or_clause(endpoint_query_terms(dataset, outcome_cfg), limit=10)
+    strict_outcome_clause = _pubmed_or_clause(outcome_terms, limit=8)
+    disease_clause = _pubmed_or_clause(disease_query_terms(dataset, outcome_cfg), limit=5)
+    attempts: list[dict[str, Any]] = []
+    if strict_outcome_clause:
+        attempts.append({"strategy": "feature_and_endpoint_aliases", "query": f"({feature_clause}) AND ({strict_outcome_clause})"})
+    if endpoint_clause:
+        attempts.append({"strategy": "feature_and_broad_endpoint_terms", "query": f"({feature_clause}) AND ({endpoint_clause})"})
+    if disease_clause:
+        attempts.append({"strategy": "feature_and_disease_terms", "query": f"({feature_clause}) AND ({disease_clause})"})
+    attempts.append({"strategy": "feature_only_for_llm_endpoint_screening", "query": f"({feature_clause})"})
+    deduped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for attempt in attempts:
+        query = str(attempt["query"])
+        if query and query not in seen:
+            seen.add(query)
+            deduped.append(attempt)
+    return deduped
+
+
+def pubmed_search_detailed(dataset: str, feature_terms: list[str], outcome_terms: list[str], outcome_cfg: dict[str, Any], retmax: int = 50) -> tuple[str, list[str], list[dict[str, Any]]]:
+    attempts = pubmed_query_attempts(dataset, feature_terms, outcome_terms, outcome_cfg)
+    enriched_attempts: list[dict[str, Any]] = []
+    for attempt in attempts:
+        query = str(attempt["query"])
+        pmids = _pubmed_query(query, retmax=retmax)
+        enriched = dict(attempt)
+        enriched["n_pmids"] = len(pmids)
+        enriched_attempts.append(enriched)
+        if pmids:
+            return query, pmids, enriched_attempts
+    return (str(attempts[-1]["query"]) if attempts else ""), [], enriched_attempts
+
+
+def pubmed_search(feature_terms: list[str], outcome_terms: list[str], retmax: int = 50) -> tuple[str, list[str]]:
+    outcome_cfg = {"name": "survival", "aliases": outcome_terms}
+    query, pmids, _attempts = pubmed_search_detailed("GENERIC", feature_terms, outcome_terms, outcome_cfg, retmax=retmax)
+    return query, pmids
+
+
+def _legacy_empty_pubtator_block() -> dict[str, Any]:
+    return {
+        "skipped": True,
+        "reason": "PubMed abstract retrieval is the primary evidence source.",
+        "relation_type": "ANY",
+        "direct_relations": [],
+        "relation_query": None,
+        "relation_search_results": [],
+    }
+
+
+def _pubmed_abstract_block(query: str | None, pmids: list[str], articles: list[dict[str, str]], attempts: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "used": True,
+        "query": query,
+        "pmids": pmids,
+        "articles": articles,
+        "query_attempts": attempts,
+    }
+
+
+def _old_pubmed_search_unused(feature_terms: list[str], outcome_terms: list[str], retmax: int = 20) -> tuple[str, list[str]]:
     feature_clause = _pubmed_or_clause(feature_terms)
     outcome_clause = _pubmed_or_clause(outcome_terms)
     if not feature_clause or not outcome_clause:
@@ -394,50 +538,164 @@ def pubmed_fetch_abstracts(pmids: list[str]) -> list[dict[str, str]]:
     return records
 
 
+def pubmed_fetch_abstracts_batched(pmids: list[str], batch_size: int = FAST_PUBMED_EFETCH_BATCH_SIZE) -> list[dict[str, str]]:
+    if not pmids:
+        return []
+    records: list[dict[str, str]] = []
+    for start in range(0, len(pmids), max(1, int(batch_size))):
+        batch = pmids[start : start + max(1, int(batch_size))]
+        records.extend(_pubmed_fetch_batch(batch))
+    return records
+
+
+def _normalize_match_text(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(value).lower()).strip()
+
+
+def _matchable_terms(terms: list[str], *, limit: int = 8) -> list[str]:
+    out: list[str] = []
+    for term in dedupe_terms(terms)[:limit]:
+        normalized = _normalize_match_text(term)
+        if len(normalized) < 3:
+            continue
+        out.append(normalized)
+    return out
+
+
+def _article_text(article: dict[str, str]) -> str:
+    return _normalize_match_text(f"{article.get('title', '')} {article.get('abstract', '')}")
+
+
+def _batch_feature_query(dataset: str, feature_terms_by_key: dict[str, list[str]], outcome_cfg: dict[str, Any], *, include_endpoint: bool) -> str:
+    feature_clauses = []
+    for terms in feature_terms_by_key.values():
+        clause = _pubmed_or_clause(terms, limit=3)
+        if clause:
+            feature_clauses.append(f"({clause})")
+    if not feature_clauses:
+        return ""
+    feature_query = " OR ".join(feature_clauses)
+    if not include_endpoint:
+        return f"({feature_query})"
+    endpoint_clause = _pubmed_or_clause(endpoint_query_terms(dataset, outcome_cfg), limit=8)
+    if not endpoint_clause:
+        return f"({feature_query})"
+    return f"({feature_query}) AND ({endpoint_clause})"
+
+
+def _assign_batch_articles_to_features(
+    *,
+    articles: list[dict[str, str]],
+    pmids: list[str],
+    feature_terms_by_key: dict[str, list[str]],
+    query: str,
+    strategy: str,
+    per_feature_limit: int,
+) -> dict[str, dict[str, Any]]:
+    article_by_pmid = {str(article.get("pmid", "")): article for article in articles if article.get("pmid")}
+    article_text_by_pmid = {pmid: _article_text(article) for pmid, article in article_by_pmid.items()}
+    assigned: dict[str, dict[str, Any]] = {}
+    for feature_key, terms in feature_terms_by_key.items():
+        match_terms = _matchable_terms(terms)
+        feature_pmids: list[str] = []
+        feature_articles: list[dict[str, str]] = []
+        for pmid in pmids:
+            article = article_by_pmid.get(str(pmid))
+            if not article:
+                continue
+            text = article_text_by_pmid.get(str(pmid), "")
+            if match_terms and not any(term in text for term in match_terms):
+                continue
+            feature_pmids.append(str(pmid))
+            feature_articles.append(article)
+            if len(feature_articles) >= per_feature_limit:
+                break
+        assigned[feature_key] = _pubmed_abstract_block(
+            query,
+            feature_pmids,
+            feature_articles,
+            [{"strategy": strategy, "query": query, "n_pmids": len(pmids), "fast_batch": True}],
+        )
+    return assigned
+
+
+def fast_pubmed_blocks_for_features(
+    dataset: str,
+    cfg: dict[str, Any],
+    feature_keys: list[str],
+    *,
+    pubmed_retmax: int,
+    batch_size: int,
+    batch_retmax: int,
+) -> dict[str, dict[str, Any]]:
+    outcome_cfg = cfg["outcome"]
+    blocks: dict[str, dict[str, Any]] = {}
+    for start in tqdm(range(0, len(feature_keys), max(1, int(batch_size))), desc=f"Fast PubMed [{dataset}]", unit="batch"):
+        keys = feature_keys[start : start + max(1, int(batch_size))]
+        feature_terms_by_key = {feature_key: entity_query_terms(cfg["features"][feature_key]) for feature_key in keys}
+        pmids_seen: set[str] = set()
+        ordered_pmids_seen: list[str] = []
+        articles_by_pmid: dict[str, dict[str, str]] = {}
+        query_attempts: list[dict[str, Any]] = []
+        selected_query = ""
+        for include_endpoint, strategy in (
+            (True, "batched_features_and_endpoint_terms"),
+            (False, "batched_features_only_for_llm_endpoint_screening"),
+        ):
+            query = _batch_feature_query(dataset, feature_terms_by_key, outcome_cfg, include_endpoint=include_endpoint)
+            if not query:
+                continue
+            selected_query = selected_query or query
+            pmids = _pubmed_query(query, retmax=max(pubmed_retmax, batch_retmax))
+            query_attempts.append({"strategy": strategy, "query": query, "n_pmids": len(pmids), "fast_batch": True})
+            new_pmids = [str(pmid) for pmid in pmids if str(pmid) not in pmids_seen]
+            for pmid in new_pmids:
+                pmids_seen.add(pmid)
+                ordered_pmids_seen.append(pmid)
+            for article in pubmed_fetch_abstracts_batched(new_pmids):
+                if article.get("pmid"):
+                    articles_by_pmid[str(article["pmid"])] = article
+
+        ordered_pmids = [pmid for pmid in ordered_pmids_seen if pmid in articles_by_pmid]
+        assigned = _assign_batch_articles_to_features(
+            articles=list(articles_by_pmid.values()),
+            pmids=ordered_pmids,
+            feature_terms_by_key=feature_terms_by_key,
+            query=selected_query,
+            strategy="fast_batched_pubmed_assignment",
+            per_feature_limit=pubmed_retmax,
+        )
+        for feature_key in keys:
+            block = assigned.get(feature_key) or _pubmed_abstract_block(selected_query, [], [], query_attempts)
+            block["query_attempts"] = query_attempts
+            blocks[feature_key] = block
+    return blocks
+
+
 def build_feature_bundle(
     dataset: str,
     cfg: dict[str, Any],
     feature_key: str,
     autocomplete_limit: int = 10,
-    pubmed_retmax: int = 20,
+    pubmed_retmax: int = 50,
+    pubmed_block: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     feature_cfg = cfg["features"][feature_key]
     outcome_cfg = cfg["outcome"]
     feature_terms = entity_query_terms(feature_cfg)
-    outcome_terms = entity_query_terms(outcome_cfg)
-    feature_candidates, selected_feature, selected_feature_query = pick_best_candidate_from_terms(
-        feature_terms,
-        feature_cfg.get("concept"),
-        autocomplete_limit,
-    )
-    outcome_candidates, selected_outcome, selected_outcome_query = pick_best_candidate_from_terms(
-        outcome_terms,
-        outcome_cfg.get("concept"),
-        autocomplete_limit,
-    )
-
-    feature_token = relation_token(selected_feature) if selected_feature else None
-    outcome_token = relation_token(selected_outcome) if selected_outcome else None
-
-    direct = []
-    relation_query = None
-    relation_result = []
-    if selected_feature and selected_feature.get("id"):
-        direct = direct_relations(
-            str(selected_feature["id"]),
-            "ANY",
-            str(outcome_cfg.get("concept", "ANY")).upper(),
+    outcome_terms = endpoint_query_terms(dataset, outcome_cfg)
+    selected_feature = synthetic_candidate(feature_cfg, feature_terms[0] if feature_terms else feature_key)
+    selected_feature_query = feature_terms[0] if feature_terms else feature_key
+    if pubmed_block is None:
+        fallback_query, fallback_pmids, query_attempts = pubmed_search_detailed(
+            dataset,
+            feature_terms,
+            outcome_terms,
+            outcome_cfg,
+            retmax=pubmed_retmax,
         )
-    if feature_token and outcome_token:
-        relation_query, relation_result = relation_search(feature_token, outcome_token, "ANY")
-
-    use_pubmed_fallback = not has_useful_pubtator_signal(selected_feature, selected_outcome, direct, relation_result)
-    fallback_pmids: list[str] = []
-    fallback_articles: list[dict[str, str]] = []
-    fallback_query = None
-    if use_pubmed_fallback:
-        fallback_query, fallback_pmids = pubmed_search(feature_terms, outcome_terms, retmax=pubmed_retmax)
         fallback_articles = pubmed_fetch_abstracts(fallback_pmids)
+        pubmed_block = _pubmed_abstract_block(fallback_query, fallback_pmids, fallback_articles, query_attempts)
 
     return {
         "feature": {
@@ -448,48 +706,57 @@ def build_feature_bundle(
             "aliases": list(feature_cfg.get("aliases", [])),
             "query_terms": feature_terms,
             "selected": selected_feature,
-            "candidates": feature_candidates,
-            "relation_token": feature_token,
+            "candidates": [selected_feature],
+            "relation_token": None,
             "selected_query": selected_feature_query,
         },
-        "pubtator3": {
-            "relation_type": "ANY",
-            "direct_relations": direct,
-            "relation_query": relation_query,
-            "relation_search_results": relation_result,
-        },
-        "pubmed_fallback": {
-            "used": use_pubmed_fallback,
-            "query": fallback_query,
-            "pmids": fallback_pmids,
-            "articles": fallback_articles,
-        },
+        "pubtator3": _legacy_empty_pubtator_block(),
+        "pubmed_abstracts": pubmed_block,
+        "pubmed_fallback": pubmed_block,
     }
 
 def build_stage1_bundle(
     dataset: str = "ADNI",
     autocomplete_limit: int = 10,
-    pubmed_retmax: int = 20,
+    pubmed_retmax: int = 50,
     csv_path: str | os.PathLike[str] | None = None,
+    fast_pubmed: bool = False,
+    pubmed_batch_size: int = 12,
+    pubmed_batch_retmax: int = 250,
 ) -> dict[str, Any]:
     dataset = str(dataset).upper()
     cfg = stage1_dataset(dataset, csv_path)
     outcome_cfg = cfg["outcome"]
-    outcome_terms = entity_query_terms(outcome_cfg)
-    outcome_candidates, selected_outcome, selected_outcome_query = pick_best_candidate_from_terms(
-        outcome_terms,
-        outcome_cfg.get("concept"),
-        autocomplete_limit,
-    )
+    outcome_terms = endpoint_query_terms(dataset, outcome_cfg)
+    selected_outcome = synthetic_candidate(outcome_cfg, outcome_terms[0] if outcome_terms else outcome_cfg.get("name"))
+    selected_outcome_query = outcome_terms[0] if outcome_terms else outcome_cfg.get("name")
 
     features = {}
     selected_keys = list(cfg["features"])
+    fast_pubmed_blocks: dict[str, dict[str, Any]] = {}
+    if fast_pubmed:
+        fast_pubmed_blocks = fast_pubmed_blocks_for_features(
+            dataset,
+            cfg,
+            selected_keys,
+            pubmed_retmax=pubmed_retmax,
+            batch_size=pubmed_batch_size,
+            batch_retmax=pubmed_batch_retmax,
+        )
     for feature_key in tqdm(selected_keys, desc=f"Stage 1 [{dataset}]", unit="feature"):
-        features[feature_key] = build_feature_bundle(dataset, cfg, feature_key, autocomplete_limit, pubmed_retmax)
+        features[feature_key] = build_feature_bundle(
+            dataset,
+            cfg,
+            feature_key,
+            autocomplete_limit,
+            pubmed_retmax,
+            pubmed_block=fast_pubmed_blocks.get(feature_key),
+        )
 
     return {
         "dataset": dataset,
         "data_path": str(Path(csv_path).resolve()) if csv_path else None,
+        "retrieval_mode": "fast_batched_pubmed" if fast_pubmed else "per_feature_pubmed",
         "feature_keys": selected_keys,
         "outcome": {
             "query": outcome_cfg["name"],
@@ -498,8 +765,8 @@ def build_stage1_bundle(
             "aliases": list(outcome_cfg.get("aliases", [])),
             "query_terms": outcome_terms,
             "selected": selected_outcome,
-            "candidates": outcome_candidates,
-            "relation_token": relation_token(selected_outcome) if selected_outcome else None,
+            "candidates": [selected_outcome],
+            "relation_token": None,
             "selected_query": selected_outcome_query,
         },
         "features": features,
@@ -507,10 +774,13 @@ def build_stage1_bundle(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Stage 1 PubTator3 retrieval with PubMed fallback.")
+    parser = argparse.ArgumentParser(description="Run Stage 1 PubMed abstract retrieval.")
     parser.add_argument("--dataset", default="ADNI", choices=dataset_names())
     parser.add_argument("--autocomplete-limit", type=int, default=10)
-    parser.add_argument("--pubmed-retmax", type=int, default=20)
+    parser.add_argument("--pubmed-retmax", type=int, default=50)
+    parser.add_argument("--fast-pubmed", action="store_true")
+    parser.add_argument("--pubmed-batch-size", type=int, default=12)
+    parser.add_argument("--pubmed-batch-retmax", type=int, default=250)
     parser.add_argument("--data-path", default=None)
     parser.add_argument("--out", default=None, help="Optional JSON output path")
     args = parser.parse_args()
@@ -520,6 +790,9 @@ def main() -> None:
         autocomplete_limit=args.autocomplete_limit,
         pubmed_retmax=args.pubmed_retmax,
         csv_path=args.data_path,
+        fast_pubmed=args.fast_pubmed,
+        pubmed_batch_size=args.pubmed_batch_size,
+        pubmed_batch_retmax=args.pubmed_batch_retmax,
     )
 
     if args.out:

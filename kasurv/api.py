@@ -25,7 +25,7 @@ def build(
     model: str,
     *,
     autocomplete_limit: int = 10,
-    pubmed_retmax: int = 20,
+    pubmed_retmax: int = 50,
     csv_path: str | os.PathLike[str] | None = None,
     stage1_out: str | os.PathLike[str] | None = None,
     stage2_out: str | os.PathLike[str] | None = None,
@@ -36,6 +36,9 @@ def build(
     replace_dataset: bool = True,
     force_stage1: bool = False,
     force_stage2: bool = False,
+    fast_pubmed: bool = False,
+    pubmed_batch_size: int = 12,
+    pubmed_batch_retmax: int = 250,
 ) -> KnowledgeGraph:
     stage1_path = Path(stage1_out) if stage1_out else _default_stage1_out(dataset)
     stage2_path = Path(stage2_out) if stage2_out else _default_stage2_out(dataset, provider)
@@ -48,6 +51,9 @@ def build(
             autocomplete_limit=autocomplete_limit,
             pubmed_retmax=pubmed_retmax,
             csv_path=csv_path,
+            fast_pubmed=fast_pubmed,
+            pubmed_batch_size=pubmed_batch_size,
+            pubmed_batch_retmax=pubmed_batch_retmax,
         )
         stage1_path.parent.mkdir(parents=True, exist_ok=True)
         stage1_path.write_text(json.dumps(stage1_payload, indent=2, ensure_ascii=False))

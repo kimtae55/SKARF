@@ -110,7 +110,7 @@ PLOT_ABLATION_MODELS = set(DEFAULT_ABLATION_MODELS)
 ANCHOR_IMPUTE_CACHE_PREFIX = "llm_anchor_imputed_scores"
 TCGA_DIRECT_LLM_CACHE_PREFIX = "tcga_mrna_direct_llm_scores"
 TCGA_MRNA_ANNOTATION_PATH = Path("data/TCGA/tcga_mrna_feature_annotations.json")
-PREFERRED_PLOT_TICKS = [0.1, 0.3, 0.5, 0.7, 0.85, 0.95]
+PREFERRED_PLOT_TICKS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95]
 
 
 def load_dataset_data(dataset: str, csv_path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
@@ -1453,7 +1453,8 @@ def plot_results(args: argparse.Namespace) -> None:
     ordered_datasets = [name for name in preferred_order if name in datasets] + [name for name in datasets if name not in preferred_order]
     axis_label_fontsize = 13
     dataset_title_fontsize = 14
-    tick_fontsize = 11
+    y_tick_fontsize = 11
+    x_tick_fontsize = 8
 
     def _replication_root_for_source(source_slug: str, dataset: str) -> list[tuple[str, Path]]:
         dataset_slug = str(dataset).lower()
@@ -1850,8 +1851,10 @@ def plot_results(args: argparse.Namespace) -> None:
             bottom_ax.grid(alpha=0.25)
             top_ax.set_xticks(x_tick_positions, x_tick_labels)
             bottom_ax.set_xticks(x_tick_positions, x_tick_labels)
-            top_ax.tick_params(labelsize=tick_fontsize)
-            bottom_ax.tick_params(labelsize=tick_fontsize)
+            top_ax.tick_params(axis="x", labelsize=x_tick_fontsize)
+            bottom_ax.tick_params(axis="x", labelsize=x_tick_fontsize)
+            top_ax.tick_params(axis="y", labelsize=y_tick_fontsize)
+            bottom_ax.tick_params(axis="y", labelsize=y_tick_fontsize)
             bottom_ax.set_xlabel("Test set proportion", fontsize=axis_label_fontsize)
 
             if col_idx == 0:

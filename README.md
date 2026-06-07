@@ -1,6 +1,6 @@
 # SKARF
 
-SKARF is a knowledge-graph-enriched random survival forest for right-censored biomedical prediction. It retrieves endpoint-specific PubMed evidence for dataset variables, verifies feature--endpoint claims with a constrained LLM schema, builds a provenance-preserving biomedical knowledge graph, and injects the resulting literature prior into survival-forest feature proposal probabilities.
+SKARF is a knowledge-graph-enriched random survival forest for right-censored biomedical prediction. It retrieves endpoint-specific PubMed evidence for dataset variables, verifies feature--endpoint claims with a constrained LLM schema, builds a dataset-specific biomedical knowledge graph, and injects the resulting literature prior into survival-forest feature proposal probabilities.
 
 ## Installation
 
@@ -16,7 +16,7 @@ python -m pip install -e .
 Required services and credentials:
 
 ```bash
-export OPENAI_API_KEY="<openai-api-key>"        # or ANTHROPIC_API_KEY
+export OPENAI_API_KEY="<openai-api-key>"        
 export NEO4J_URI="bolt://localhost:7687"
 export NEO4J_USERNAME="neo4j"
 export NEO4J_PASSWORD="<neo4j-password>"

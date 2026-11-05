@@ -1,6 +1,15 @@
+"""Built-in dataset metadata, feature aliases, and local data-path resolution.
+
+Retrieval and verification use these definitions to map predictor names to
+biomedical search terms and to the prespecified survival endpoint. Dataset
+Configurations and annotations are bundled under ``skarf/resources``;
+patient-level CSVs remain external inputs.
+"""
+
 from __future__ import annotations
 
 import json
+import os
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -8,9 +17,32 @@ from typing import Any
 
 import pandas as pd
 
-DATA_ROOT = Path("data")
-SUPPORTED_DATASETS = ["ADNI", "METABRIC", "NKI70", "TCGA", "SUPPORT", "RHC"]
+# Metadata ships with the package so ``build(..., csv_path=...)`` works even
+# when only the SKARF package is checked out. Patient-level CSVs remain external.
+DATA_ROOT = Path(os.environ.get("SKARF_METADATA_ROOT", Path(__file__).resolve().parent / "resources"))
+SUPPORTED_DATASETS = [
+    "ADNI",
+    "METABRIC",
+    "NKI70",
+    "TCGA",
+    "TCGA-BRCA",
+    "TCGA-KIRC",
+    "TCGA-LUAD",
+    "TCGA-LUSC",
+    "TCGA-HNSC",
+    "TCGA-COAD",
+    "TCGA-CRC",
+    "TCGA-BLCA",
+    "TCGA-STAD",
+    "TCGA-LIHC",
+    "TCGA-OV",
+    "TCGA-LGG",
+    "TCGA-PAN-CANCER",
+    "SUPPORT",
+    "RHC",
+]
 TCGA_MRNA_ANNOTATION_PATH = DATA_ROOT / "TCGA" / "tcga_mrna_feature_annotations.json"
+TCGA_ENSEMBL_SYMBOL_CACHE = DATA_ROOT / "agent_generated_priors" / "ensembl_symbol_cache.json"
 ADNI_SNP_ANNOTATION_PATH = DATA_ROOT / "ADNI" / "adni_snp_annotations.json"
 NKI70_FEATURE_ANNOTATION_PATH = DATA_ROOT / "NKI70" / "nki70_feature_annotations.json"
 
@@ -63,6 +95,19 @@ def _annotation_terms(annotation: dict[str, Any]) -> list[str]:
 
 def _config_path(dataset: str) -> Path:
     dataset = str(dataset).upper()
+    if dataset == "TCGA-PAN-CANCER":
+        return DATA_ROOT / "TCGA-PAN-CANCER" / "dataset_config.json"
+    if dataset.startswith("TCGA-") and (DATA_ROOT / "TCGA_MULTI" / dataset).exists():
+        sd2_config = DATA_ROOT / "TCGA_MULTI" / dataset / "dataset_config_sd2p00.json"
+        if sd2_config.exists():
+            return sd2_config
+        sd1_config = DATA_ROOT / "TCGA_MULTI" / dataset / "dataset_config_sd1p50.json"
+        if sd1_config.exists():
+            return sd1_config
+        sd_config = DATA_ROOT / "TCGA_MULTI" / dataset / "dataset_config_sd3p50.json"
+        if sd_config.exists():
+            return sd_config
+        return DATA_ROOT / "TCGA_MULTI" / dataset / "dataset_config.json"
     return DATA_ROOT / dataset / "dataset_config.json"
 
 
@@ -291,6 +336,7 @@ def _normalize_tcga_mirna_label(column: str) -> tuple[str, str, list[str]]:
     return raw, f"{name} expression", aliases
 
 
+@lru_cache(maxsize=None)
 def _load_tcga_mrna_annotations() -> dict[str, dict[str, Any]]:
     if not TCGA_MRNA_ANNOTATION_PATH.exists():
         return {}
@@ -302,6 +348,19 @@ def _load_tcga_mrna_annotations() -> dict[str, dict[str, Any]]:
     if not isinstance(annotations, dict):
         return {}
     return {str(key): dict(value or {}) for key, value in annotations.items() if isinstance(value, dict)}
+
+
+@lru_cache(maxsize=None)
+def _load_tcga_ensembl_symbols() -> dict[str, str]:
+    if not TCGA_ENSEMBL_SYMBOL_CACHE.exists():
+        return {}
+    try:
+        payload = json.loads(TCGA_ENSEMBL_SYMBOL_CACHE.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {str(key): str(value).strip() for key, value in payload.items() if isinstance(value, str) and value.strip()}
 
 
 def _tcga_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
@@ -316,8 +375,18 @@ def _tcga_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
             "stage1_name": spec["name"],
             "stage1_concept": spec.get("concept"),
             "aliases": _default_aliases(column, spec["name"], spec.get("aliases")),
+            "knowledge_augment": bool(spec.get("knowledge_augment", True)),
         }
     dynamic_rules = cfg.get("dynamic_rules", {})
+    if "mrna_expression" not in dynamic_rules:
+        dynamic_rules = {
+            **dynamic_rules,
+            "mrna_expression": {
+                "concept_type": "gene_expression",
+                "feature_to_concept_relation": "measures",
+                "definition_template": "mRNA expression measurement for {name} in the TCGA cohort",
+            },
+        }
     raw = str(column)
     if raw.lower().startswith("hsa-"):
         raw, name, extra_aliases = _normalize_tcga_mirna_label(column)
@@ -329,7 +398,7 @@ def _tcga_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
         stable_id = raw.split(".", 1)[0]
         annotations = _load_tcga_mrna_annotations()
         annotation = annotations.get(raw) or annotations.get(stable_id) or {}
-        gene_symbol = str(annotation.get("gene_symbol") or "").strip()
+        gene_symbol = str(annotation.get("gene_symbol") or _load_tcga_ensembl_symbols().get(stable_id) or "").strip()
         gene_name = str(annotation.get("gene_name") or "").strip()
         if gene_symbol and gene_symbol.lower() != "unknown":
             name = f"{gene_symbol} expression"
@@ -339,7 +408,7 @@ def _tcga_feature_spec(column: str, cfg: dict[str, Any]) -> dict[str, Any]:
                 definition_name = gene_symbol
             definition = str(
                 annotation.get("definition")
-                or f"mRNA expression measurement for {definition_name}, encoded by Ensembl gene {stable_id}, in the TCGA-BRCA breast cancer cohort"
+                or f"mRNA expression measurement for {definition_name}, encoded by Ensembl gene {stable_id}, in the {cfg.get('dataset', 'TCGA')} cohort"
             )
             annotation_aliases = [str(item) for item in list(annotation.get("aliases", []) or [])]
             extra_aliases = [
@@ -413,7 +482,7 @@ def _feature_spec(dataset: str, column: str, cfg: dict[str, Any]) -> dict[str, A
         return _metabric_feature_spec(column, cfg)
     if dataset == "NKI70":
         return _nki70_feature_spec(column, cfg)
-    if dataset == "TCGA":
+    if dataset.startswith("TCGA"):
         return _tcga_feature_spec(column, cfg)
     if dataset == "SUPPORT":
         return _support_feature_spec(column, cfg)
@@ -427,8 +496,9 @@ def stage1_dataset(dataset: str, csv_path: str | Path | None = None) -> dict:
     cfg = _load_config(dataset)
     path = csv_path or default_data_path(dataset)
     features: dict[str, dict[str, Any]] = {}
+    selected_columns = set(model_feature_columns(dataset, path))
     for col in _feature_columns_from_config(cfg, path):
-        if col not in model_feature_columns(dataset, path):
+        if col not in selected_columns:
             continue
         spec = _feature_spec(dataset, col, cfg)
         if not bool(spec.get("knowledge_augment", True)):

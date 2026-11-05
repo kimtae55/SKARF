@@ -1,15 +1,10 @@
-"""Stage 2: validate and canonicalize Stage 1 PubMed evidence with an LLM.
+"""LLM verification and canonicalization of source-linked PubMed evidence.
 
-This stage consumes the Stage 1 JSON, then:
-1. validates whether PubMed abstract evidence matches the intended dataset
-   variable and endpoint definitions;
-2. canonicalizes retained article evidence into a controlled relation schema;
-3. writes per-paper records and aggregated edge statistics that Stage 3 can use
-   deterministically to compute edge weights.
-
-Examples:
-    python src/stage2.py --provider openai --model gpt-5.4
-    python src/stage2.py --provider anthropic --model claude-sonnet-4-5
+The constrained verifier classifies feature--outcome claims as support,
+contradiction, or unclear and records accepted PMIDs and relation types. The
+public ``skarf.build`` workflow then computes manuscript knowledge scores
+from the retained records. The stage CLI remains available as
+``python -m skarf.llm_verification``.
 """
 
 from __future__ import annotations
@@ -25,7 +20,7 @@ from typing import Any
 
 from tqdm.auto import tqdm
 
-from kasurv.dataset_registry import dataset_names, stage2_definitions
+from skarf.dataset_registry import dataset_names, stage2_definitions
 
 STAGE1_DEFAULT = Path("results/stage1/adni_stage1.json")
 OUTDIR = Path("results/stage2")
@@ -72,9 +67,21 @@ POLARITY_ALIASES = {
 
 
 class LLMClient:
-    def __init__(self, provider: str, model: str, *, initial_usage: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        provider: str,
+        model: str,
+        *,
+        initial_usage: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        max_tokens: int = MAX_TOKENS,
+        openai_max_completion_tokens: int | None = None,
+    ):
         self.provider = provider
         self.model = model
+        self.reasoning_effort = reasoning_effort
+        self.max_tokens = max_tokens
+        self.openai_max_completion_tokens = openai_max_completion_tokens
         self.usage = self._empty_usage()
         if initial_usage:
             for key, value in initial_usage.items():
@@ -100,8 +107,9 @@ class LLMClient:
         return {
             "provider": self.provider,
             "model": self.model,
-            "temperature": TEMPERATURE,
-            "max_tokens": MAX_TOKENS if self.provider == "anthropic" else None,
+            "temperature": TEMPERATURE if self.reasoning_effort is None else None,
+            "reasoning_effort": self.reasoning_effort,
+            "max_tokens": self.max_tokens if self.provider == "anthropic" else self.openai_max_completion_tokens,
             "max_retries": MAX_RETRIES,
             "usage_scope": "stage2_llm_calls",
             "api_calls": 0,
@@ -147,29 +155,39 @@ class LLMClient:
         last_error: Exception | None = None
         for _attempt in range(MAX_RETRIES):
             if self.provider == "openai":
-                response = self.client.chat.completions.create(
+                request: dict[str, Any] = dict(
                     model=self.model,
-                    temperature=TEMPERATURE,
                     response_format={"type": "json_object"},
                     messages=[
                         {"role": "system", "content": "Return only valid JSON."},
                         {"role": "user", "content": prompt},
                     ],
                 )
-                text = response.choices[0].message.content or "{}"
+                if self.reasoning_effort is None:
+                    request["temperature"] = TEMPERATURE
+                else:
+                    request["reasoning_effort"] = self.reasoning_effort
+                if self.openai_max_completion_tokens is not None:
+                    request["max_completion_tokens"] = self.openai_max_completion_tokens
+                response = self.client.chat.completions.create(**request)
+                text = response.choices[0].message.content or ""
             else:
-                response = self.client.messages.create(
+                request = dict(
                     model=self.model,
-                    temperature=TEMPERATURE,
-                    max_tokens=MAX_TOKENS,
+                    max_tokens=self.max_tokens,
                     system="Return only valid JSON.",
                     messages=[{"role": "user", "content": prompt}],
                 )
+                if self.reasoning_effort is None:
+                    request["temperature"] = TEMPERATURE
+                else:
+                    request["output_config"] = {"effort": self.reasoning_effort}
+                response = self.client.messages.create(**request)
                 text_parts = []
                 for block in response.content:
                     if getattr(block, "type", None) == "text":
                         text_parts.append(block.text)
-                text = "\n".join(text_parts) or "{}"
+                text = "\n".join(text_parts)
             self.usage["api_calls"] += 1
             self._record_usage(response)
             try:
@@ -558,8 +576,8 @@ Output JSON:
 """.strip()
 
 
-def build_pubmed_canonicalization_prompt(dataset: str, outcome: dict[str, Any], feature_key: str, feature_meta: dict[str, Any], feature_record: dict[str, Any]) -> str:
-    papers = top_pubmed_articles(feature_record)
+def build_pubmed_canonicalization_prompt(dataset: str, outcome: dict[str, Any], feature_key: str, feature_meta: dict[str, Any], feature_record: dict[str, Any], max_articles: int = 10) -> str:
+    papers = top_pubmed_articles(feature_record, limit=max_articles)
     paper_lines = []
     for paper in papers:
         paper_lines.append(
@@ -640,8 +658,10 @@ Rules:
 - canonical_outcome_concept must reproduce the provided canonical outcome concept ID, name, and type exactly.
 - feature_to_concept_relation should usually be one of: measures, demographic_attribute, is_variant_of.
 - relation_type must be chosen from the allowed list only.
-- polarity means whether the paper supports relevance, contradicts relevance, or is unclear.
+- polarity is about whether a feature--outcome relationship exists, not the direction of its effect.
+- Reported higher risk and reported lower risk both support a relationship. Use contradict only for explicit evidence against the relationship for the specified endpoint (for example, a null association or failed replication). Use unclear for incidental co-occurrence, an unrelated endpoint, or an ambiguous finding.
 - keep should be true only if the article is about the intended feature meaning and the intended outcome.
+- Return only PMIDs supplied in PubMed articles, at most one record per PMID.
 - population, endpoint, and study_design should be short extracted strings when recoverable; otherwise return an empty string.
 - bridge_concepts should contain at most 2 intermediate canonical concepts that connect the feature concept to the outcome concept.
 - If no intermediate concept is clearly justified, return an empty list for bridge_concepts.
@@ -675,7 +695,7 @@ def normalize_paper_record(
     concept_bank_by_alias: dict[str, list[dict[str, Any]]],
     default_feature_to_concept: str | None = None,
 ) -> dict[str, Any]:
-    keep = bool(record.get("keep", False))
+    keep = record.get("keep") is True
     reason = str(record.get("reason", ""))
     try:
         relation_type = validate_choice(str(record.get("relation_type", "associated_with")), RELATION_TYPES, "relation_type")
@@ -726,14 +746,14 @@ def aggregate_feature(
     support = sum(r["polarity"] == "support" for r in kept)
     contradict = sum(r["polarity"] == "contradict" for r in kept)
     unclear = sum(r["polarity"] == "unclear" for r in kept)
-    feature_included = feature_match_decision == "accept" and support > 0 and not (support > 0 and contradict > 0)
+    # Contradictions discount supporting claims in the SKARF score; they do not
+    # erase an otherwise supported feature from the evidence record.
+    feature_included = feature_match_decision == "accept" and support > 0
     exclusion_reason = None
     if feature_match_decision != "accept":
         exclusion_reason = "feature_entity_rejected"
     elif support <= 0:
         exclusion_reason = "no_supporting_literature"
-    elif support > 0 and contradict > 0:
-        exclusion_reason = "direct_support_and_contradiction_conflict"
 
     edge_stats: dict[tuple[str, str, str], dict[str, Any]] = {}
     concept_index: dict[str, dict[str, Any]] = {
@@ -854,11 +874,12 @@ def process_feature(
     feature_record: dict[str, Any],
     concept_bank_by_id: dict[str, dict[str, Any]],
     concept_bank_by_alias: dict[str, list[dict[str, Any]]],
+    max_articles: int = 10,
 ) -> dict[str, Any]:
     pubmed_block = feature_record.get("pubmed_abstracts") or feature_record.get("pubmed_fallback") or {}
     if pubmed_block.get("used", False):
         route = "pubmed_abstract"
-        prompt = build_pubmed_canonicalization_prompt(dataset, outcome, feature_key, feature_meta, feature_record)
+        prompt = build_pubmed_canonicalization_prompt(dataset, outcome, feature_key, feature_meta, feature_record, max_articles=max_articles)
         response = llm.json_response(prompt)
         feature_match_decision = "accept"
         feature_match_reason = "PubMed abstract canonicalization used"
@@ -892,6 +913,15 @@ def process_feature(
         forced_id=outcome.get("canonical_concept_id"),
     )
     raw_records = response.get("paper_records", [])
+    if not isinstance(raw_records, list):
+        raw_records = []
+    expected_feature_id = str(feature_meta.get("canonical_concept_id", ""))
+    expected_outcome_id = str(outcome.get("canonical_concept_id", ""))
+    supplied_feature = response.get("canonical_feature_concept")
+    supplied_outcome = response.get("canonical_outcome_concept")
+    supplied_feature_id = str(supplied_feature.get("id", "")) if isinstance(supplied_feature, dict) else ""
+    supplied_outcome_id = str(supplied_outcome.get("id", "")) if isinstance(supplied_outcome, dict) else ""
+    identity_valid = supplied_feature_id == expected_feature_id and supplied_outcome_id == expected_outcome_id
     paper_records = [
         normalize_paper_record(
             dataset,
@@ -904,6 +934,24 @@ def process_feature(
         for record in raw_records
         if isinstance(record, dict)
     ]
+    if route == "pubmed_abstract":
+        supplied = {str(article.get("pmid", "")): article for article in top_pubmed_articles(feature_record, limit=max_articles)}
+        seen_pmids: set[str] = set()
+        for record in paper_records:
+            pmid = record["pmid"]
+            if pmid not in supplied:
+                record["keep"] = False
+                record["reason"] = f"{record['reason']}; PMID was not supplied to verifier".strip("; ")
+            elif pmid in seen_pmids:
+                record["keep"] = False
+                record["reason"] = f"{record['reason']}; duplicate PMID".strip("; ")
+            else:
+                record["title"] = str(supplied[pmid].get("title", ""))
+                seen_pmids.add(pmid)
+    if not identity_valid:
+        for record in paper_records:
+            record["keep"] = False
+            record["reason"] = f"{record['reason']}; inconsistent canonical feature or outcome ID".strip("; ")
     aggregate = aggregate_feature(
         dataset,
         feature_key,
@@ -919,6 +967,7 @@ def process_feature(
         "route": route,
         "feature_match_decision": feature_match_decision,
         "feature_match_reason": feature_match_reason,
+        "canonical_identity_valid": identity_valid,
         "llm_response": response,
         "paper_records": paper_records,
         "aggregate": aggregate,
@@ -933,11 +982,17 @@ def build_stage2_bundle(
     *,
     existing_payload: dict[str, Any] | None = None,
     checkpoint_path: Path | None = None,
+    max_articles: int = 10,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
+    if max_articles < 1:
+        raise ValueError("max_articles must be at least 1")
+    stage1_sha256 = hashlib.sha256(json.dumps(stage1, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     dataset = stage1["dataset"]
     dataset_defs = stage2_definitions(dataset, stage1.get("data_path"))
     initial_usage = (existing_payload or {}).get("llm_usage") if isinstance(existing_payload, dict) else None
-    llm = LLMClient(provider=provider, model=model, initial_usage=initial_usage if isinstance(initial_usage, dict) else None)
+    llm = LLMClient(provider=provider, model=model, reasoning_effort=reasoning_effort,
+                    initial_usage=initial_usage if isinstance(initial_usage, dict) else None)
     concept_bank_by_id, concept_bank_by_alias = build_concept_bank_indexes(dataset_defs)
 
     outcome = {
@@ -955,6 +1010,9 @@ def build_stage2_bundle(
         and existing_payload.get("dataset") == dataset
         and existing_payload.get("provider") == provider
         and existing_payload.get("model") == model
+        and existing_payload.get("stage1_sha256") == stage1_sha256
+        and existing_payload.get("max_articles") == max_articles
+        and existing_payload.get("reasoning_effort") == reasoning_effort
         and isinstance(existing_payload.get("features"), dict)
     ):
         features = dict(existing_payload["features"])
@@ -965,6 +1023,10 @@ def build_stage2_bundle(
         "model": model,
         "schema_version": "stage2_claim_graph_v2",
         "stage1_source": str(stage1_source),
+        "stage1_sha256": stage1_sha256,
+        "literature_filter": stage1.get("literature_filter"),
+        "max_articles": max_articles,
+        "reasoning_effort": reasoning_effort,
         "outcome": outcome,
         "features": features,
         "llm_usage": llm.usage_summary(),
@@ -982,11 +1044,14 @@ def build_stage2_bundle(
             feature_record,
             concept_bank_by_id,
             concept_bank_by_alias,
+            max_articles=max_articles,
         )
         payload["llm_usage"] = llm.usage_summary()
         if checkpoint_path is not None:
             checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-            checkpoint_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+            temporary = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
+            temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+            temporary.replace(checkpoint_path)
 
     payload["llm_usage"] = llm.usage_summary()
     return payload
@@ -997,12 +1062,15 @@ def main() -> None:
     parser.add_argument("--stage1", default=str(STAGE1_DEFAULT))
     parser.add_argument("--provider", required=True, choices=["openai", "anthropic"])
     parser.add_argument("--model", required=True)
+    parser.add_argument("--max-articles", type=int, default=10, help="Maximum retrieved abstracts verified per feature")
+    parser.add_argument("--reasoning-effort", default=None, help="Provider-supported reasoning/thinking effort")
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
     stage1 = load_stage1(Path(args.stage1))
     stage1_path = Path(args.stage1)
-    payload = build_stage2_bundle(stage1, args.provider, args.model, stage1_path)
+    payload = build_stage2_bundle(stage1, args.provider, args.model, stage1_path,
+                                  max_articles=args.max_articles, reasoning_effort=args.reasoning_effort)
 
     OUTDIR.mkdir(parents=True, exist_ok=True)
     outpath = Path(args.out) if args.out else OUTDIR / f"{stage1['dataset'].lower()}_stage2_{args.provider}.json"

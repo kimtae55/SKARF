@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skarf"
+version = "0.1.0"
+description = "Literature-augmented random survival forests"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "requests",
+  "openai",
+  "anthropic",
+  "numpy",
+  "pandas",
+  "scikit-learn",
+  "scikit-survival",
+  "scipy",
+  "tqdm",
+]
+
+[tool.setuptools]
+packages = ["skarf"]
+package-dir = {skarf = "."}
+
+[tool.setuptools.package-data]
+skarf = ["resources/*/*.json", "resources/*/*/*.json", "resources/*/*/*/*.json"]

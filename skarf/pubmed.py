@@ -1,19 +1,20 @@
-"""Stage 1 retrieval for KASurv.
+"""PubMed retrieval for dataset features and their survival endpoint.
 
-This module implements the current Stage 1 pipeline described in the proposal:
-1. canonicalize dataset feature and endpoint strings into PubMed query aliases;
-2. retrieve PubMed abstracts with endpoint-aware, progressively broader queries.
-
-Example:
-    python src/stage1.py --dataset ADNI
+Dataset metadata supplies feature and outcome aliases. Queries progress from
+endpoint-specific to broader feature terms, retain PMID provenance, and can
+exclude cohort-referencing or out-of-date publications before verification.
+The public entry point is ``skarf.build``; the stage CLI remains available as
+``python -m skarf.pubmed``.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import threading
 import time
 import warnings
 import xml.etree.ElementTree as ET
@@ -23,7 +24,8 @@ from typing import Any
 import requests
 from tqdm.auto import tqdm
 
-from kasurv.dataset_registry import dataset_names, stage1_dataset
+from skarf.dataset_registry import dataset_names, stage1_dataset
+from skarf.filters import LiteratureFilter, publication_date
 
 PUBTATOR_AUTOCOMPLETE_URL = "https://www.ncbi.nlm.nih.gov/research/pubtator3-api/entity/autocomplete/"
 PUBTATOR_RELATIONS_URL = "https://www.ncbi.nlm.nih.gov/research/pubtator3-api/relations"
@@ -39,6 +41,19 @@ PUBMED_EFETCH_BATCH_SIZE = 10
 FAST_PUBMED_EFETCH_BATCH_SIZE = 100
 NCBI_API_KEY = os.environ.get("NCBI_API_KEY")
 NCBI_EMAIL = os.environ.get("NCBI_EMAIL")
+NCBI_MIN_INTERVAL_SECONDS = 0.38 if not NCBI_API_KEY else 0.11
+_ncbi_request_lock = threading.Lock()
+_last_ncbi_request_at = 0.0
+
+
+def _wait_for_ncbi_slot() -> None:
+    global _last_ncbi_request_at
+    with _ncbi_request_lock:
+        now = time.monotonic()
+        remaining = NCBI_MIN_INTERVAL_SECONDS - (now - _last_ncbi_request_at)
+        if remaining > 0:
+            time.sleep(remaining)
+        _last_ncbi_request_at = time.monotonic()
 
 def _request(url: str, expect_json: bool, **params: Any) -> Any:
     request_params = dict(params)
@@ -52,6 +67,8 @@ def _request(url: str, expect_json: bool, **params: Any) -> Any:
     last_error: Exception | None = None
     for attempt in range(MAX_RETRIES):
         try:
+            if "eutils.ncbi.nlm.nih.gov" in url:
+                _wait_for_ncbi_slot()
             response = requests.get(url, params=request_params, headers=headers, timeout=TIMEOUT)
             if response.status_code == 429:
                 retry_after = response.headers.get("Retry-After")
@@ -369,14 +386,16 @@ def disease_query_terms(dataset: str, outcome_cfg: dict[str, Any]) -> list[str]:
     return entity_query_terms(outcome_cfg)[:4]
 
 
-def _pubmed_query(query: str, retmax: int) -> list[str]:
+def _pubmed_query(query: str, retmax: int, literature_filter: LiteratureFilter | None = None) -> list[str]:
+    date_params = literature_filter.esearch_date_params() if literature_filter else {}
     payload = get_json(
         PUBMED_ESEARCH_URL,
         db="pubmed",
-        term=query,
+        term=literature_filter.apply_query(query) if literature_filter else query,
         retmode="json",
         retmax=retmax,
         sort="relevance",
+        **date_params,
     )
     return payload.get("esearchresult", {}).get("idlist", [])
 
@@ -406,18 +425,22 @@ def pubmed_query_attempts(dataset: str, feature_terms: list[str], outcome_terms:
     return deduped
 
 
-def pubmed_search_detailed(dataset: str, feature_terms: list[str], outcome_terms: list[str], outcome_cfg: dict[str, Any], retmax: int = 50) -> tuple[str, list[str], list[dict[str, Any]]]:
+def pubmed_search_detailed(dataset: str, feature_terms: list[str], outcome_terms: list[str], outcome_cfg: dict[str, Any], retmax: int = 50, literature_filter: LiteratureFilter | None = None) -> tuple[str, list[str], list[dict[str, Any]]]:
     attempts = pubmed_query_attempts(dataset, feature_terms, outcome_terms, outcome_cfg)
     enriched_attempts: list[dict[str, Any]] = []
     for attempt in attempts:
         query = str(attempt["query"])
-        pmids = _pubmed_query(query, retmax=retmax)
+        pmids = _pubmed_query(query, retmax=retmax, literature_filter=literature_filter)
         enriched = dict(attempt)
+        enriched["query"] = literature_filter.apply_query(query) if literature_filter else query
+        if literature_filter:
+            enriched["date_params"] = literature_filter.esearch_date_params()
         enriched["n_pmids"] = len(pmids)
         enriched_attempts.append(enriched)
         if pmids:
-            return query, pmids, enriched_attempts
-    return (str(attempts[-1]["query"]) if attempts else ""), [], enriched_attempts
+            return str(enriched["query"]), pmids, enriched_attempts
+    last_query = str(attempts[-1]["query"]) if attempts else ""
+    return (literature_filter.apply_query(last_query) if literature_filter and last_query else last_query), [], enriched_attempts
 
 
 def pubmed_search(feature_terms: list[str], outcome_terms: list[str], retmax: int = 50) -> tuple[str, list[str]]:
@@ -437,13 +460,14 @@ def _legacy_empty_pubtator_block() -> dict[str, Any]:
     }
 
 
-def _pubmed_abstract_block(query: str | None, pmids: list[str], articles: list[dict[str, str]], attempts: list[dict[str, Any]]) -> dict[str, Any]:
+def _pubmed_abstract_block(query: str | None, pmids: list[str], articles: list[dict[str, str]], attempts: list[dict[str, Any]], filter_rejections: dict[str, int] | None = None) -> dict[str, Any]:
     return {
         "used": True,
         "query": query,
         "pmids": pmids,
         "articles": articles,
         "query_attempts": attempts,
+        "filter_rejections": filter_rejections or {},
     }
 
 
@@ -481,8 +505,23 @@ def _parse_pubmed_articles(xml_text: str) -> list[dict[str, str]]:
             text = "".join(node.itertext()).strip()
             if text:
                 abstract_parts.append(f"{label}: {text}" if label else text)
-        records.append({"pmid": pmid, "title": title, "abstract": "\n".join(abstract_parts)})
+        records.append({"pmid": pmid, "title": title, "abstract": "\n".join(abstract_parts),
+                        **publication_date(article)})
     return records
+
+
+def _filter_articles(articles: list[dict[str, str]], literature_filter: LiteratureFilter | None) -> tuple[list[dict[str, str]], dict[str, int]]:
+    if literature_filter is None:
+        return articles, {}
+    retained: list[dict[str, str]] = []
+    rejected: dict[str, int] = {}
+    for article in articles:
+        reason = literature_filter.rejection_reason(article)
+        if reason:
+            rejected[reason] = rejected.get(reason, 0) + 1
+        else:
+            retained.append(article)
+    return retained, rejected
 
 
 def _pubmed_fetch_batch(pmids: list[str]) -> list[dict[str, str]]:
@@ -627,12 +666,30 @@ def fast_pubmed_blocks_for_features(
     pubmed_retmax: int,
     batch_size: int,
     batch_retmax: int,
+    checkpoint_dir: Path | None = None,
+    literature_filter: LiteratureFilter | None = None,
 ) -> dict[str, dict[str, Any]]:
     outcome_cfg = cfg["outcome"]
     blocks: dict[str, dict[str, Any]] = {}
     for start in tqdm(range(0, len(feature_keys), max(1, int(batch_size))), desc=f"Fast PubMed [{dataset}]", unit="batch"):
         keys = feature_keys[start : start + max(1, int(batch_size))]
         feature_terms_by_key = {feature_key: entity_query_terms(cfg["features"][feature_key]) for feature_key in keys}
+        part_path = None
+        if checkpoint_dir is not None:
+            fingerprint = hashlib.sha256(json.dumps({
+                "dataset": dataset,
+                "terms": feature_terms_by_key,
+                "outcome": outcome_cfg,
+                "pubmed_retmax": pubmed_retmax,
+                "batch_retmax": batch_retmax,
+                "literature_filter": literature_filter.to_dict() if literature_filter else None,
+            }, sort_keys=True, default=str).encode()).hexdigest()[:16]
+            part_path = checkpoint_dir / f"{start:06d}_{fingerprint}.json"
+            if part_path.exists():
+                cached = json.loads(part_path.read_text())
+                if set(cached) == set(keys):
+                    blocks.update(cached)
+                    continue
         pmids_seen: set[str] = set()
         ordered_pmids_seen: list[str] = []
         articles_by_pmid: dict[str, dict[str, str]] = {}
@@ -645,14 +702,18 @@ def fast_pubmed_blocks_for_features(
             query = _batch_feature_query(dataset, feature_terms_by_key, outcome_cfg, include_endpoint=include_endpoint)
             if not query:
                 continue
-            selected_query = selected_query or query
-            pmids = _pubmed_query(query, retmax=max(pubmed_retmax, batch_retmax))
-            query_attempts.append({"strategy": strategy, "query": query, "n_pmids": len(pmids), "fast_batch": True})
+            filtered_query = literature_filter.apply_query(query) if literature_filter else query
+            selected_query = selected_query or filtered_query
+            pmids = _pubmed_query(query, retmax=max(pubmed_retmax, batch_retmax), literature_filter=literature_filter)
+            query_attempts.append({"strategy": strategy, "query": filtered_query, "n_pmids": len(pmids), "fast_batch": True,
+                                   "date_params": literature_filter.esearch_date_params() if literature_filter else {}})
             new_pmids = [str(pmid) for pmid in pmids if str(pmid) not in pmids_seen]
             for pmid in new_pmids:
                 pmids_seen.add(pmid)
                 ordered_pmids_seen.append(pmid)
-            for article in pubmed_fetch_abstracts_batched(new_pmids):
+            fetched, rejected = _filter_articles(pubmed_fetch_abstracts_batched(new_pmids), literature_filter)
+            query_attempts[-1]["filter_rejections"] = rejected
+            for article in fetched:
                 if article.get("pmid"):
                     articles_by_pmid[str(article["pmid"])] = article
 
@@ -669,6 +730,11 @@ def fast_pubmed_blocks_for_features(
             block = assigned.get(feature_key) or _pubmed_abstract_block(selected_query, [], [], query_attempts)
             block["query_attempts"] = query_attempts
             blocks[feature_key] = block
+        if part_path is not None:
+            part_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = part_path.with_name(part_path.name + ".tmp")
+            temp_path.write_text(json.dumps({key: blocks[key] for key in keys}, ensure_ascii=False))
+            os.replace(temp_path, part_path)
     return blocks
 
 
@@ -679,6 +745,7 @@ def build_feature_bundle(
     autocomplete_limit: int = 10,
     pubmed_retmax: int = 50,
     pubmed_block: dict[str, Any] | None = None,
+    literature_filter: LiteratureFilter | None = None,
 ) -> dict[str, Any]:
     feature_cfg = cfg["features"][feature_key]
     outcome_cfg = cfg["outcome"]
@@ -693,9 +760,12 @@ def build_feature_bundle(
             outcome_terms,
             outcome_cfg,
             retmax=pubmed_retmax,
+            literature_filter=literature_filter,
         )
         fallback_articles = pubmed_fetch_abstracts(fallback_pmids)
-        pubmed_block = _pubmed_abstract_block(fallback_query, fallback_pmids, fallback_articles, query_attempts)
+        fallback_articles, rejected = _filter_articles(fallback_articles, literature_filter)
+        retained_pmids = [str(article["pmid"]) for article in fallback_articles if article.get("pmid")]
+        pubmed_block = _pubmed_abstract_block(fallback_query, retained_pmids, fallback_articles, query_attempts, rejected)
 
     return {
         "feature": {
@@ -723,6 +793,8 @@ def build_stage1_bundle(
     fast_pubmed: bool = False,
     pubmed_batch_size: int = 12,
     pubmed_batch_retmax: int = 250,
+    checkpoint_dir: Path | None = None,
+    literature_filter: LiteratureFilter | None = None,
 ) -> dict[str, Any]:
     dataset = str(dataset).upper()
     cfg = stage1_dataset(dataset, csv_path)
@@ -742,6 +814,8 @@ def build_stage1_bundle(
             pubmed_retmax=pubmed_retmax,
             batch_size=pubmed_batch_size,
             batch_retmax=pubmed_batch_retmax,
+            checkpoint_dir=checkpoint_dir,
+            literature_filter=literature_filter,
         )
     for feature_key in tqdm(selected_keys, desc=f"Stage 1 [{dataset}]", unit="feature"):
         features[feature_key] = build_feature_bundle(
@@ -751,12 +825,16 @@ def build_stage1_bundle(
             autocomplete_limit,
             pubmed_retmax,
             pubmed_block=fast_pubmed_blocks.get(feature_key),
+            literature_filter=literature_filter,
         )
 
     return {
         "dataset": dataset,
         "data_path": str(Path(csv_path).resolve()) if csv_path else None,
         "retrieval_mode": "fast_batched_pubmed" if fast_pubmed else "per_feature_pubmed",
+        "retrieval_config": {"pubmed_retmax": pubmed_retmax, "fast_pubmed": fast_pubmed,
+                             "pubmed_batch_size": pubmed_batch_size, "pubmed_batch_retmax": pubmed_batch_retmax},
+        "literature_filter": literature_filter.to_dict() if literature_filter else None,
         "feature_keys": selected_keys,
         "outcome": {
             "query": outcome_cfg["name"],
@@ -782,8 +860,18 @@ def main() -> None:
     parser.add_argument("--pubmed-batch-size", type=int, default=12)
     parser.add_argument("--pubmed-batch-retmax", type=int, default=250)
     parser.add_argument("--data-path", default=None)
+    parser.add_argument("--exclude-cohort-mentions", action="store_true")
+    parser.add_argument("--cohort-term", action="append", default=None, help="Cohort phrase to exclude; repeatable")
+    parser.add_argument("--published-from", default=None, help="Inclusive ISO publication date")
+    parser.add_argument("--published-until", default=None, help="Inclusive ISO publication date")
     parser.add_argument("--out", default=None, help="Optional JSON output path")
     args = parser.parse_args()
+
+    literature_filter = LiteratureFilter.for_dataset(
+        args.dataset, exclude_cohort_mentions=args.exclude_cohort_mentions,
+        cohort_terms=args.cohort_term, published_from=args.published_from,
+        published_until=args.published_until,
+    ) if args.exclude_cohort_mentions or args.published_from or args.published_until else None
 
     payload = build_stage1_bundle(
         dataset=args.dataset,
@@ -793,6 +881,7 @@ def main() -> None:
         fast_pubmed=args.fast_pubmed,
         pubmed_batch_size=args.pubmed_batch_size,
         pubmed_batch_retmax=args.pubmed_batch_retmax,
+        literature_filter=literature_filter,
     )
 
     if args.out:

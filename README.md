@@ -90,6 +90,3 @@ All importable code and built-in dataset metadata live in the single `skarf/` fo
 | `skarf/llm_verification.py`, `knowledge_scores.py` | LLM claim verification and manuscript knowledge-score formula |
 | `skarf/forest.py`, `empirical.py`, `nodewise.py` | RSF/SKARF fit helpers, in-bag Cox or log-rank weights, weighted survival trees |
 | `skarf/resources/` | Bundled dataset configurations and feature annotations; no patient data |
-| `examples/legacy/` | Historical graph, benchmark, split, and audit code retained for reproducibility |
-
-The historical graph-backed workflow and its instructions are under `examples/legacy/`; they are not part of the installed SKARF package.

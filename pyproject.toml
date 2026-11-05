@@ -12,15 +12,16 @@ dependencies = [
   "requests",
   "openai",
   "anthropic",
-  "neo4j",
   "numpy",
   "pandas",
-  "networkx",
   "scikit-learn",
-  "lifelines",
   "scikit-survival",
-  "xgbse",
+  "scipy",
+  "tqdm",
 ]
 
 [tool.setuptools]
-packages = ["kasurv", "skarf"]
+packages = ["skarf"]
+
+[tool.setuptools.package-data]
+skarf = ["resources/*/*.json", "resources/*/*/*.json", "resources/*/*/*/*.json"]

@@ -11,7 +11,7 @@ import pandas as pd
 DATA_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = DATA_ROOT / "TCGA_MULTI"
 OUTPUT_ROOT = DATA_ROOT / "TCGA-PAN-CANCER"
-SD_THRESHOLD = 3.5
+SD_THRESHOLD = 3
 BRCA_CLINICAL = (
     "paper_age_at_initial_pathologic_diagnosis",
     "race",

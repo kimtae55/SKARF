@@ -55,22 +55,6 @@ survival = skarf.predict_survival(X_te, times)
 
 The default lambda grid is `0, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1`. Lambda is selected using **training-only five-fold cross-validation**: highest mean C-index, with lower mean IBS breaking ties. If lambda was already selected using training data, pass `lambda_weight=<value>` to fit once without repeating CV. Both fitted objects provide `predict_risk`, `predict_survival(X, times)`, and scikit-survival-style `predict` and `predict_survival_function` methods.
 
-The empirical association test is selectable without changing the survival-tree split criterion:
-
-```python
-# Manuscript default: in-bag log-rank p-values with BH adjustment.
-default_model = SKARF(knowledge_scores=feature_scores)
-
-# Sensitivity option: univariate Cox score tests for continuous predictors;
-# categorical predictors still use a multigroup log-rank test.
-cox_model = SKARF(
-    knowledge_scores=feature_scores,
-    empirical_method="cox",
-    pvalue_adjustment="bh",
-    categorical_features=["pathologic_stage", "sex"],
-)
-```
-
 ## Package layout
 
 | File / Directory | Role |

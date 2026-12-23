@@ -73,10 +73,9 @@ cox_model = SKARF(
 
 ## Package layout
 
-| File | Role |
+| File / Directory | Role |
 | --- | --- |
-| `skarf/literature.py` | Public `build` orchestration and resumable evidence artifacts |
-| `skarf/pubmed.py`, `filters.py`, `dataset_registry.py` | PubMed retrieval, optional literature filters, dataset aliases |
-| `skarf/llm_verification.py`, `knowledge_scores.py` | LLM claim verification and manuscript knowledge-score formula |
-| `skarf/forest.py`, `empirical.py`, `nodewise.py` | RSF/SKARF fit helpers, in-bag Cox or log-rank weights, weighted survival trees |
-| `skarf/resources/` | Bundled dataset configurations and feature annotations; no patient data |
+| `config/` | Configuration files for datasets and experimental settings |
+| `data/` | Dataset preparation and preprocessing scripts |
+| `skarf/` | Core SKARF implementation, including literature retrieval, LLM verification, knowledge scoring, and survival forest modeling |
+| `slurm/` | SLURM job submission scripts for HPC experiments |

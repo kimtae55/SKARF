@@ -71,16 +71,6 @@ cox_model = SKARF(
 )
 ```
 
-`empirical_method` accepts `"logrank"` (default) or `"cox"`. `pvalue_adjustment` accepts `"bh"` (default) or `"none"`, permitting all four empirical-weighting ablation configurations. In Cox mode, the original continuous values enter a univariate Cox score test with Breslow handling of tied event times. For encoded categorical predictors, the empirical test remains multigroup log-rank. Pass `categorical_features` as column names or indices to identify them explicitly; when omitted, the original heuristic treats features with at most 12 distinct integer-coded levels as categorical. All modes continue to select survival-tree splits with the standard log-rank criterion.
-
-`build` (also available as `build_knowledge`) stores `config.json`, `retrieval.json`, `verification.json`, and `knowledge_scores.json` in its output directory. Completed verification responses are reused on restart. Use `force_retrieval=True` or `force_verification=True` to refresh a stage. PubMed retrieval is limited by `pubmed_retmax` (default 50 per feature); the first `max_articles` retrieved abstracts per feature (default 50) are sent to the verifier. Set both limits for broader coverage, or lower `max_articles` to control API cost.
-
-The optional literature filters are `exclude_cohort_mentions=True`, `cohort_terms=[...]`, `published_from="YYYY-MM-DD"`, and `published_until="YYYY-MM-DD"`. Cohort filtering excludes explicit cohort names in titles and abstracts. Publication-date bounds are inclusive. Articles with missing dates or month/year-only dates that cannot be placed wholly inside the requested interval are excluded. The same filters are applied to PubMed queries and checked again against fetched records. For a custom cohort name, pass `cohort_terms` with `exclude_cohort_mentions=True`.
-
-`SKARF` also supports the scikit-survival estimator interface: `fit(X, y)`, `predict(X)`, `predict_survival_function(X)`, `predict_cumulative_hazard_function(X)`, and `score(X, y)`. Each bootstrap tree computes empirical p-values from its in-bag observations using the selected association test and adjustment, transforms them to max-normalized `-log(p)` or `-log(q)` scores, and adds the fixed knowledge scores. The forest samples candidate variables without replacement at each node from weights `z_bj + lambda * s_j`, then uses the standard log-rank split criterion. Ensemble survival is `exp(-mean cumulative hazard)`.
-
-All importable code and built-in dataset metadata live in the single `skarf/` folder. Patient-level CSV files are intentionally separate; pass `csv_path` when building literature evidence outside this repository. The built-in metadata covers the supported datasets, while the forest estimator accepts any numeric feature matrix and structured survival outcomes.
-
 ## Package layout
 
 | File | Role |

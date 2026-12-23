@@ -21,7 +21,7 @@ export OPENAI_API_KEY="<openai-api-key>"
 
 For Anthropic, set `ANTHROPIC_API_KEY` instead. The public package does not require Neo4j.
 
-## Public Python API
+## Usage
 
 ```python
 from skarf import (
@@ -63,3 +63,11 @@ The default lambda grid is `0, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 
 | `data/` | Dataset preparation and preprocessing scripts |
 | `skarf/` | Core SKARF implementation, including literature retrieval, LLM verification, knowledge scoring, and survival forest modeling |
 | `slurm/` | SLURM job submission scripts for HPC experiments |
+
+## Accessing the datasets used in this paper
+
+1. METABRIC: https://www.kaggle.com/datasets/raghadalharbi/breast-cancer-gene-expression-profiles-metabric
+2. ADNI: https://adni.loni.usc.edu
+3. TCGA: https://gdc.cancer.gov/about-data/publications/pancanatlas
+
+
